@@ -27,3 +27,22 @@ body {
     transition-duration: 0.01ms !important;
   }
 }
+
+@media print {
+  body {
+    background-color: #ffffff !important;
+  }
+  .print-hidden {
+    display: none !important;
+  }
+  .print-only-report {
+    position: static !important;
+    inset: auto !important;
+    background: #ffffff !important;
+    padding: 0 !important;
+    box-shadow: none !important;
+    border: none !important;
+    max-width: none !important;
+    width: 100% !important;
+  }
+}

@@ -759,6 +759,83 @@ export function createApiApp() {
     res.send(csv);
   });
 
+  // Relatório simples personalizado com seleção de usuários: Nome, CPF e Nota da prova
+  app.post('/api/admin/export-report', requireAdmin, (req, res) => {
+    const rawIds: unknown[] = Array.isArray(req.body?.candidateIds) ? req.body.candidateIds : [];
+    const format = req.body?.format === 'json' ? 'json' : 'csv';
+    const maskCpf = Boolean(req.body?.maskCpf);
+
+    const uniqueIds = Array.from(
+      new Set(
+        rawIds.filter((id): id is string => typeof id === 'string' && isValidId(id))
+      )
+    ).slice(0, 5000);
+
+    if (uniqueIds.length === 0) {
+      res.status(400).json({ error: 'Selecione pelo menos um usuário para exportar o relatório.' });
+      return;
+    }
+
+    const idSet = new Set(uniqueIds);
+    const store = getStore();
+    const selected = store.candidates
+      .filter((c) => idSet.has(c.id))
+      .sort((a, b) => a.fullName.localeCompare(b.fullName, 'pt-BR'));
+
+    if (selected.length === 0) {
+      res.status(404).json({ error: 'Nenhum dos usuários selecionados foi encontrado.' });
+      return;
+    }
+
+    const items = selected.map((c) => {
+      const info = getCandidateStatus(c, store.attempts);
+      const latestScore =
+        info.latestCompleted && typeof info.latestCompleted.score === 'number'
+          ? info.latestCompleted.score
+          : null;
+      const statusLabel =
+        info.status === 'concluiu'
+          ? 'Concluiu'
+          : info.status === 'em_andamento'
+            ? 'Em andamento'
+            : 'Não iniciou';
+      return {
+        id: c.id,
+        fullName: c.fullName,
+        cpf: maskCpf ? obscureCpf(c.cpf) : formatCpf(c.cpf),
+        score: latestScore,
+        scoreDisplay:
+          latestScore !== null ? `${latestScore.toFixed(1).replace('.', ',')}%` : 'Não concluiu',
+        passed: info.latestCompleted?.passed ?? null,
+        statusLabel,
+      };
+    });
+
+    if (format === 'json') {
+      res.json({
+        generatedAt: new Date().toISOString(),
+        maskCpf,
+        items,
+      });
+      return;
+    }
+
+    const headers = ['Nome completo', maskCpf ? 'CPF (mascarado LGPD)' : 'CPF', 'Nota da prova'];
+    const lines = [headers.map(escapeCsvCell).join(';')];
+    for (const item of items) {
+      lines.push(
+        [item.fullName, item.cpf, item.scoreDisplay]
+          .map(escapeCsvCell)
+          .join(';')
+      );
+    }
+
+    const csv = `\uFEFF${lines.join('\r\n')}`;
+    res.setHeader('Content-Type', 'text/csv; charset=utf-8');
+    res.setHeader('Content-Disposition', 'attachment; filename="relatorio-avaliacoes-nr13.csv"');
+    res.send(csv);
+  });
+
   // =========================================================
   // BANCO DE QUESTÕES (ADMIN)
   // =========================================================

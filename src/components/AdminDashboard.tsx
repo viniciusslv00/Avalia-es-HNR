@@ -4,12 +4,14 @@ import {
   Copy,
   Database,
   Download,
+  FileText,
   History,
   KeyRound,
   LogOut,
   MessageSquareHeart,
   Pencil,
   Plus,
+  Printer,
   RotateCcw,
   Search,
   Share2,
@@ -67,6 +69,29 @@ export function AdminDashboard({
 
   // Modal de exclusão
   const [deleteTarget, setDeleteTarget] = useState<AdminCandidateRow | null>(null);
+
+  // Modal de exportar relatórios (seleção de usuários)
+  const [reportOpen, setReportOpen] = useState(false);
+  const [reportLoadingList, setReportLoadingList] = useState(false);
+  const [reportCandidates, setReportCandidates] = useState<AdminCandidateRow[]>([]);
+  const [reportSelectedIds, setReportSelectedIds] = useState<string[]>([]);
+  const [reportSearch, setReportSearch] = useState('');
+  const [reportMaskCpf, setReportMaskCpf] = useState(false);
+  const [reportSubmitting, setReportSubmitting] = useState(false);
+  const [reportError, setReportError] = useState<string | null>(null);
+  const [reportPreview, setReportPreview] = useState<{
+    generatedAt: string;
+    maskCpf: boolean;
+    items: {
+      id: string;
+      fullName: string;
+      cpf: string;
+      score: number | null;
+      scoreDisplay: string;
+      passed: boolean | null;
+      statusLabel: string;
+    }[];
+  } | null>(null);
 
   const showToast = useCallback((type: 'success' | 'error', message: string) => {
     setToast({ type, message });
@@ -303,6 +328,90 @@ export function AdminDashboard({
     }
   }
 
+  async function openReportModal() {
+    setReportOpen(true);
+    setReportError(null);
+    setReportSearch('');
+    setReportPreview(null);
+    setReportLoadingList(true);
+    try {
+      const res = await fetch('/api/admin/candidates', {
+        headers: { Authorization: `Bearer ${token}` },
+      });
+      if (res.status === 401) {
+        onLogout();
+        return;
+      }
+      const data = await res.json();
+      const allRows: AdminCandidateRow[] = data.candidates || [];
+      setReportCandidates(allRows);
+      // Pré-seleciona os usuários concluídos se houver; senão deixa todos prontos para escolha
+      setReportSelectedIds(allRows.filter((r) => r.status === 'concluiu').map((r) => r.id));
+    } catch {
+      setReportError('Não foi possível carregar a lista completa de usuários.');
+    } finally {
+      setReportLoadingList(false);
+    }
+  }
+
+  function toggleReportCandidate(id: string) {
+    setReportSelectedIds((prev) =>
+      prev.includes(id) ? prev.filter((item) => item !== id) : [...prev, id]
+    );
+  }
+
+  async function handleExportCustomReport(format: 'csv' | 'json') {
+    if (reportSelectedIds.length === 0) {
+      setReportError('Selecione pelo menos um usuário para gerar o relatório.');
+      return;
+    }
+    setReportError(null);
+    setReportSubmitting(true);
+    try {
+      const res = await fetch('/api/admin/export-report', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify({
+          candidateIds: reportSelectedIds,
+          format,
+          maskCpf: reportMaskCpf,
+        }),
+      });
+      if (res.status === 401) {
+        onLogout();
+        return;
+      }
+      if (!res.ok) {
+        const errData = await res.json().catch(() => ({}));
+        setReportError(errData.error || 'Não foi possível gerar o relatório.');
+        return;
+      }
+      if (format === 'json') {
+        const preview = await res.json();
+        setReportPreview(preview);
+        return;
+      }
+      const blob = await res.blob();
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = 'relatorio-avaliacoes-nr13.csv';
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      URL.revokeObjectURL(url);
+      setReportOpen(false);
+      showToast('success', `Relatório exportado com ${reportSelectedIds.length} usuário(s).`);
+    } catch {
+      setReportError('Erro de comunicação ao gerar o relatório.');
+    } finally {
+      setReportSubmitting(false);
+    }
+  }
+
   async function handleCopyExamLink() {
     const examUrl = `${window.location.origin}/prova`;
     try {
@@ -341,7 +450,8 @@ export function AdminDashboard({
         : 'Pesquisa de satisfação';
 
   return (
-    <div className="min-h-screen flex bg-[#F4F5F7]">
+    <>
+    <div className={`min-h-screen flex bg-[#F4F5F7] ${reportPreview ? 'print-hidden' : ''}`}>
       {/* Sidebar Desktop */}
       <aside className="hidden lg:flex w-64 shrink-0 flex-col bg-[#0F172A] text-slate-300 border-r border-slate-800">
         <div className="h-16 px-5 flex items-center border-b border-slate-800">
@@ -631,14 +741,24 @@ export function AdminDashboard({
                     </div>
                   </div>
 
-                  <button
-                    type="button"
-                    onClick={handleExportResultsCsv}
-                    className="h-10 px-3.5 text-sm font-medium text-slate-700 bg-white border border-slate-300 rounded-lg hover:bg-slate-50 inline-flex items-center justify-center gap-2 whitespace-nowrap shrink-0 cursor-pointer"
-                  >
-                    <Download className="w-4 h-4" aria-hidden="true" />
-                    Exportar CSV
-                  </button>
+                  <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2 shrink-0">
+                    <button
+                      type="button"
+                      onClick={openReportModal}
+                      className="h-10 px-3.5 text-sm font-semibold text-white bg-[#0369A1] rounded-lg hover:bg-[#075985] inline-flex items-center justify-center gap-2 whitespace-nowrap shrink-0 cursor-pointer"
+                    >
+                      <FileText className="w-4 h-4 shrink-0" aria-hidden="true" />
+                      Exportar Relatórios
+                    </button>
+                    <button
+                      type="button"
+                      onClick={handleExportResultsCsv}
+                      className="h-10 px-3.5 text-sm font-medium text-slate-700 bg-white border border-slate-300 rounded-lg hover:bg-slate-50 inline-flex items-center justify-center gap-2 whitespace-nowrap shrink-0 cursor-pointer"
+                    >
+                      <Download className="w-4 h-4 shrink-0" aria-hidden="true" />
+                      Exportar CSV
+                    </button>
+                  </div>
                 </div>
 
                 {loading ? (
@@ -864,7 +984,7 @@ export function AdminDashboard({
             <p className="mt-1 text-sm text-slate-600">
               {editingId
                 ? 'Atualize o nome completo ou CPF do avaliado.'
-                : 'A senha aleatória de 8 caracteres será gerada automaticamente e exibida na coluna Senha da tabela.'}
+                : 'A senha aleatória de 8 caracteres será gerada automaticamente, sem prazo de expiração, e exibida na coluna Senha da tabela.'}
             </p>
 
             <form onSubmit={handleSaveUser} className="mt-5 space-y-4">
@@ -1052,6 +1172,255 @@ export function AdminDashboard({
           </div>
         </div>
       )}
+
+      {/* Modal Exportar Relatórios (Seleção de usuários) */}
+      {reportOpen && !reportPreview && (
+        <div
+          className="fixed inset-0 z-50 bg-slate-900/50 flex items-center justify-center p-4"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="report-modal-title"
+        >
+          <div className="bg-white border border-slate-200 rounded-xl max-w-2xl w-full p-5 sm:p-6 flex flex-col max-h-[90vh]">
+            <div className="flex items-start justify-between gap-4">
+              <div>
+                <h3 id="report-modal-title" className="text-lg font-bold text-slate-900">
+                  Exportar Relatórios
+                </h3>
+                <p className="mt-1 text-sm text-slate-600">
+                  Escolha os usuários para gerar um relatório simples com <strong>Nome</strong>,{' '}
+                  <strong>CPF</strong> e <strong>Nota da prova</strong>.
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setReportOpen(false)}
+                aria-label="Fechar"
+                className="text-slate-400 hover:text-slate-700 cursor-pointer"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+
+            {(() => {
+              const q = reportSearch.trim().toLowerCase();
+              const filteredReportUsers = reportCandidates.filter((c) => {
+                if (!q) return true;
+                return (
+                  c.fullName.toLowerCase().includes(q) ||
+                  c.cpfObscured.toLowerCase().includes(q)
+                );
+              });
+
+              return (
+                <>
+                  <div className="mt-4 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5">
+                    <div className="relative flex-1">
+                      <Search
+                        className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2"
+                        aria-hidden="true"
+                      />
+                      <input
+                        type="text"
+                        value={reportSearch}
+                        onChange={(e) => setReportSearch(e.target.value)}
+                        placeholder="Filtrar usuários..."
+                        className="w-full h-10 pl-9 pr-3 text-sm bg-white border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-[#0369A1]/30 focus:border-[#0369A1]"
+                      />
+                    </div>
+                    <div className="flex items-center gap-2 shrink-0">
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setReportSelectedIds((prev) =>
+                            Array.from(new Set([...prev, ...filteredReportUsers.map((u) => u.id)]))
+                          )
+                        }
+                        className="h-9 px-3 text-xs font-medium text-[#0369A1] bg-sky-50 border border-sky-200 rounded-lg hover:bg-sky-100 whitespace-nowrap cursor-pointer"
+                      >
+                        Selecionar todos
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setReportSelectedIds([])}
+                        className="h-9 px-3 text-xs font-medium text-slate-700 bg-white border border-slate-300 rounded-lg hover:bg-slate-50 whitespace-nowrap cursor-pointer"
+                      >
+                        Limpar
+                      </button>
+                    </div>
+                  </div>
+
+                  <p className="mt-2.5 text-xs text-slate-500 font-mono tabular-nums">
+                    {reportSelectedIds.length} de {reportCandidates.length} usuário(s) selecionado(s)
+                  </p>
+
+                  <div className="mt-2 border border-slate-200 rounded-lg overflow-y-auto flex-1 min-h-[200px] max-h-[340px] divide-y divide-slate-100">
+                    {reportLoadingList ? (
+                      <div className="p-6 text-center text-sm text-slate-500">
+                        Carregando usuários...
+                      </div>
+                    ) : filteredReportUsers.length === 0 ? (
+                      <div className="p-6 text-center text-sm text-slate-500">
+                        Nenhum usuário encontrado.
+                      </div>
+                    ) : (
+                      filteredReportUsers.map((u) => {
+                        const checked = reportSelectedIds.includes(u.id);
+                        return (
+                          <label
+                            key={u.id}
+                            className={`px-3.5 py-2.5 flex items-center gap-3 cursor-pointer hover:bg-slate-50 ${
+                              checked ? 'bg-sky-50/50' : ''
+                            }`}
+                          >
+                            <input
+                              type="checkbox"
+                              checked={checked}
+                              onChange={() => toggleReportCandidate(u.id)}
+                              className="h-4 w-4 rounded border-slate-300 text-[#0369A1] focus:ring-[#0369A1] shrink-0"
+                            />
+                            <div className="flex-1 min-w-0">
+                              <p className="text-sm font-medium text-slate-900 truncate">
+                                {u.fullName}
+                              </p>
+                              <p className="text-xs text-slate-500 font-mono tabular-nums">
+                                {u.cpfObscured} · {STATUS_LABELS[u.status]}
+                              </p>
+                            </div>
+                            <span
+                              className={`text-xs font-mono tabular-nums font-semibold shrink-0 ${
+                                u.latestScore === null
+                                  ? 'text-slate-400'
+                                  : u.latestPassed
+                                    ? 'text-emerald-700'
+                                    : 'text-red-700'
+                              }`}
+                            >
+                              {u.latestScore !== null
+                                ? `${u.latestScore.toFixed(1).replace('.', ',')}%`
+                                : '—'}
+                            </span>
+                          </label>
+                        );
+                      })
+                    )}
+                  </div>
+
+                  <label className="mt-4 flex items-center gap-2 text-xs text-slate-700 cursor-pointer select-none">
+                    <input
+                      type="checkbox"
+                      checked={reportMaskCpf}
+                      onChange={(e) => setReportMaskCpf(e.target.checked)}
+                      className="h-4 w-4 rounded border-slate-300 text-[#0369A1] focus:ring-[#0369A1]"
+                    />
+                    <span>Ocultar parte dos dígitos do CPF no relatório (LGPD)</span>
+                  </label>
+
+                  {reportError && (
+                    <div
+                      role="alert"
+                      className="mt-3 p-3 rounded-lg bg-red-50 border border-red-200 text-sm text-red-800"
+                    >
+                      {reportError}
+                    </div>
+                  )}
+
+                  <div className="mt-5 flex flex-col-reverse sm:flex-row sm:items-center justify-end gap-2">
+                    <button
+                      type="button"
+                      disabled={reportSubmitting}
+                      onClick={() => setReportOpen(false)}
+                      className="w-full sm:w-auto h-10 px-4 text-sm font-medium text-slate-700 bg-white border border-slate-300 rounded-lg hover:bg-slate-50 cursor-pointer"
+                    >
+                      Cancelar
+                    </button>
+                    <button
+                      type="button"
+                      disabled={reportSubmitting || reportSelectedIds.length === 0}
+                      onClick={() => handleExportCustomReport('json')}
+                      className="w-full sm:w-auto h-10 px-4 text-sm font-medium text-slate-800 bg-white border border-slate-300 rounded-lg hover:bg-slate-50 disabled:opacity-50 inline-flex items-center justify-center gap-2 cursor-pointer"
+                    >
+                      <Printer className="w-4 h-4 shrink-0" aria-hidden="true" />
+                      Visualizar / Imprimir PDF
+                    </button>
+                    <button
+                      type="button"
+                      disabled={reportSubmitting || reportSelectedIds.length === 0}
+                      onClick={() => handleExportCustomReport('csv')}
+                      className="w-full sm:w-auto h-10 px-4 text-sm font-semibold text-white bg-[#0369A1] rounded-lg hover:bg-[#075985] disabled:opacity-50 inline-flex items-center justify-center gap-2 cursor-pointer"
+                    >
+                      <Download className="w-4 h-4 shrink-0" aria-hidden="true" />
+                      {reportSubmitting ? 'Gerando...' : 'Baixar CSV (Excel)'}
+                    </button>
+                  </div>
+                </>
+              );
+            })()}
+          </div>
+        </div>
+      )}
     </div>
+
+    {/* Visualização limpa para impressão / salvar em PDF */}
+    {reportPreview && (
+      <div className="fixed inset-0 z-50 bg-white overflow-y-auto p-6 sm:p-10 print-only-report">
+        <div className="max-w-4xl mx-auto space-y-6">
+          <div className="flex flex-wrap items-center justify-between gap-3 pb-4 border-b border-slate-300">
+            <div>
+              <h1 className="text-xl font-bold text-slate-900">
+                Avaliações - HNR Engenharia
+              </h1>
+              <p className="text-sm text-slate-600 mt-0.5">
+                Relatório de Notas · Emitido em {formatDateTimeBr(reportPreview.generatedAt)} ·{' '}
+                {reportPreview.items.length} usuário(s)
+              </p>
+            </div>
+            <div className="flex items-center gap-2 print-hidden">
+              <button
+                type="button"
+                onClick={() => setReportPreview(null)}
+                className="h-10 px-4 text-sm font-medium text-slate-700 bg-white border border-slate-300 rounded-lg hover:bg-slate-50 cursor-pointer"
+              >
+                Voltar
+              </button>
+              <button
+                type="button"
+                onClick={() => window.print()}
+                className="h-10 px-4 text-sm font-semibold text-white bg-[#0369A1] rounded-lg hover:bg-[#075985] inline-flex items-center gap-2 cursor-pointer"
+              >
+                <Printer className="w-4 h-4 shrink-0" aria-hidden="true" />
+                Imprimir / Salvar PDF
+              </button>
+            </div>
+          </div>
+
+          <table className="w-full text-left border-collapse border border-slate-300">
+            <thead>
+              <tr className="bg-slate-100 text-xs font-semibold text-slate-800 border-b border-slate-300">
+                <th className="py-3 px-4 border-r border-slate-300">Nome completo</th>
+                <th className="py-3 px-4 border-r border-slate-300">CPF</th>
+                <th className="py-3 px-4 text-right">Nota da prova</th>
+              </tr>
+            </thead>
+            <tbody className="divide-y divide-slate-200 text-sm">
+              {reportPreview.items.map((item) => (
+                <tr key={item.id}>
+                  <td className="py-2.5 px-4 text-slate-900 border-r border-slate-200">
+                    {item.fullName}
+                  </td>
+                  <td className="py-2.5 px-4 font-mono tabular-nums text-slate-700 border-r border-slate-200 whitespace-nowrap">
+                    {item.cpf}
+                  </td>
+                  <td className="py-2.5 px-4 text-right font-mono tabular-nums font-semibold whitespace-nowrap text-slate-900">
+                    {item.scoreDisplay}
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      </div>
+    )}
+    </>
   );
 }
