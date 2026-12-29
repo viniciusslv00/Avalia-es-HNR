@@ -91,6 +91,7 @@ export function AdminAuthView({ onAuthenticated, onNavigateCandidate }: AdminAut
       const res = await fetch('/api/admin/google-login', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
+        credentials: 'same-origin',
         body: JSON.stringify({ idToken }),
       });
       const data = await res.json();
@@ -103,7 +104,8 @@ export function AdminAuthView({ onAuthenticated, onNavigateCandidate }: AdminAut
         return;
       }
 
-      onAuthenticated(data.token, data.email);
+      // Usa o idToken RS256 assinado pelo Google para validar em qualquer instância serverless sem deslogar
+      onAuthenticated(idToken, data.email);
     } catch (err) {
       const code =
         err && typeof err === 'object' && 'code' in err ? String((err as { code: unknown }).code) : '';
@@ -136,6 +138,7 @@ export function AdminAuthView({ onAuthenticated, onNavigateCandidate }: AdminAut
       const res = await fetch(endpoint, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
+        credentials: 'same-origin',
         body: JSON.stringify(body),
       });
       const data = await res.json();

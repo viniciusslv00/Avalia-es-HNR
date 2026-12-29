@@ -3,8 +3,10 @@ import crypto from 'node:crypto';
 import path from 'node:path';
 import express, { type Request, type Response } from 'express';
 import {
+  clearAdminSessionCookie,
   requireAdmin,
   requireCandidate,
+  setAdminSessionCookie,
   signSessionToken,
   type AuthedRequest,
 } from './auth.ts';
@@ -219,11 +221,32 @@ export function createApiApp() {
       sub: `google:${verified.uid}`,
       email: verified.email,
     });
+    setAdminSessionCookie(req, res, token);
     res.json({
       token,
       email: verified.email,
       name: verified.name,
     });
+  });
+
+  // Verifica sessão administrativa ativa via cookie HttpOnly ou Bearer token
+  app.get('/api/admin/session', requireAdmin, (req: AuthedRequest, res: Response) => {
+    const refreshedToken = signSessionToken({
+      role: 'admin',
+      sub: req.session!.sub,
+      ...(req.session?.email ? { email: req.session.email } : {}),
+    });
+    setAdminSessionCookie(req, res, refreshedToken);
+    res.json({
+      ok: true,
+      token: refreshedToken,
+      email: req.session?.email ?? null,
+    });
+  });
+
+  app.post('/api/admin/logout', (req, res) => {
+    clearAdminSessionCookie(req, res);
+    res.json({ ok: true });
   });
 
   // Primeiro acesso atômico: só funciona se ADMIN_PASSWORD estiver vazia E nenhum hash admin existir
@@ -261,6 +284,7 @@ export function createApiApp() {
       await flushStore();
 
       const token = signSessionToken({ role: 'admin', sub: 'admin' });
+      setAdminSessionCookie(req, res, token);
       res.status(201).json({ token });
     } catch (err) {
       console.error('Erro ao salvar senha administrativa:', err);
@@ -322,6 +346,7 @@ export function createApiApp() {
 
     adminLockouts.delete(key);
     const token = signSessionToken({ role: 'admin', sub: 'admin' });
+    setAdminSessionCookie(req, res, token);
     res.json({ token, envConfigured });
   });
 
