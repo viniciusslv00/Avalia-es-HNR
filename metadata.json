@@ -1,0 +1,6 @@
+{
+  "name": "Avaliação Técnica NR-13",
+  "description": "Sistema seguro de avaliação técnica para operadores de caldeiras (NR-13) com painel administrativo, correção no servidor, controle de tentativas, pesquisa de satisfação anônima e adequação à LGPD.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

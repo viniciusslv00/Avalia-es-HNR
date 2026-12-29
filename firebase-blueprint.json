@@ -1,0 +1,119 @@
+{
+  "entities": {
+    "Candidate": {
+      "title": "Candidate",
+      "description": "Cadastro restrito do avaliado com nome completo, CPF validado e hash da senha. Acesso direto pelo navegador é bloqueado pelas regras.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "fullName": { "type": "string", "minLength": 3, "maxLength": 160 },
+        "cpf": { "type": "string", "minLength": 11, "maxLength": 11, "pattern": "^[0-9]{11}$" },
+        "passwordHash": { "type": "string", "maxLength": 256 },
+        "passwordSalt": { "type": "string", "maxLength": 128 },
+        "allowedAttempts": { "type": "integer" },
+        "failedLoginCount": { "type": "integer" },
+        "lockedUntil": { "type": "string", "maxLength": 64 },
+        "createdAt": { "type": "string", "format": "date-time", "maxLength": 64 },
+        "updatedAt": { "type": "string", "format": "date-time", "maxLength": 64 }
+      },
+      "required": ["id", "fullName", "cpf", "passwordHash", "passwordSalt", "allowedAttempts", "createdAt"]
+    },
+    "Question": {
+      "title": "Question",
+      "description": "Questão do banco técnico NR-13 com gabarito mantido estritamente no servidor.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 64, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "text": { "type": "string", "minLength": 10, "maxLength": 2000 },
+        "correct": { "type": "string", "enum": ["A", "B", "C", "D"] },
+        "updatedAt": { "type": "string", "format": "date-time", "maxLength": 64 }
+      },
+      "required": ["id", "text", "correct"]
+    },
+    "ExamAttempt": {
+      "title": "ExamAttempt",
+      "description": "Tentativa de prova com ordem sorteada de 20 questões, alternativas embaralhadas e respostas do candidato.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "candidateId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "attemptNumber": { "type": "integer" },
+        "status": { "type": "string", "enum": ["in_progress", "completed"] },
+        "score": { "type": "number" },
+        "correctCount": { "type": "integer" },
+        "totalQuestions": { "type": "integer" },
+        "passed": { "type": "boolean" },
+        "startedAt": { "type": "string", "format": "date-time", "maxLength": 64 },
+        "finishedAt": { "type": "string", "format": "date-time", "maxLength": 64 }
+      },
+      "required": ["id", "candidateId", "attemptNumber", "status", "totalQuestions", "startedAt"]
+    },
+    "SurveyResponse": {
+      "title": "SurveyResponse",
+      "description": "Resposta anônima da pesquisa de satisfação, totalmente desvinculada de nome, CPF e tentativa.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "clarity": { "type": "integer" },
+        "adequacy": { "type": "integer" },
+        "usability": { "type": "integer" },
+        "timePace": { "type": "integer" },
+        "environment": { "type": "integer" },
+        "leadershipSupport": { "type": "integer" },
+        "workUtility": { "type": "integer" },
+        "comment": { "type": "string", "maxLength": 1500 },
+        "submittedAt": { "type": "string", "format": "date-time", "maxLength": 64 }
+      },
+      "required": ["id", "clarity", "adequacy", "usability", "timePace", "environment", "leadershipSupport", "workUtility", "submittedAt"]
+    },
+    "SystemConfig": {
+      "title": "SystemConfig",
+      "description": "Configurações internas do servidor (ex.: hash de primeiro acesso do administrador caso variável de ambiente não exista).",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 64, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "adminPasswordHash": { "type": "string", "maxLength": 256 },
+        "adminPasswordSalt": { "type": "string", "maxLength": 128 },
+        "updatedAt": { "type": "string", "format": "date-time", "maxLength": 64 }
+      },
+      "required": ["id"]
+    },
+    "SurveyReceipt": {
+      "title": "SurveyReceipt",
+      "description": "Registro técnico separado para evitar múltiplas respostas da pesquisa por uma mesma tentativa sem vincular qual resposta pertence a qual pessoa.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "attemptIdHash": { "type": "string", "maxLength": 128 },
+        "submittedAt": { "type": "string", "format": "date-time", "maxLength": 64 }
+      },
+      "required": ["id", "attemptIdHash", "submittedAt"]
+    }
+  },
+  "firestore": {
+    "/candidates/{candidateId}": {
+      "schema": { "$ref": "#/entities/Candidate" },
+      "description": "Dados cadastrais e hashes de senha dos avaliados — acesso direto negado pelas regras."
+    },
+    "/questions/{questionId}": {
+      "schema": { "$ref": "#/entities/Question" },
+      "description": "Banco de questões NR-13 incluindo gabarito — acesso direto negado pelas regras."
+    },
+    "/attempts/{attemptId}": {
+      "schema": { "$ref": "#/entities/ExamAttempt" },
+      "description": "Tentativas e notas das avaliações — acesso direto negado pelas regras."
+    },
+    "/survey_responses/{responseId}": {
+      "schema": { "$ref": "#/entities/SurveyResponse" },
+      "description": "Respostas anônimas da pesquisa de satisfação — acesso direto negado pelas regras."
+    },
+    "/survey_receipts/{receiptId}": {
+      "schema": { "$ref": "#/entities/SurveyReceipt" },
+      "description": "Hashes de controle de envio único da pesquisa — acesso direto negado pelas regras."
+    },
+    "/system_config/{configId}": {
+      "schema": { "$ref": "#/entities/SystemConfig" },
+      "description": "Configuração administrativa interna — acesso direto negado pelas regras."
+    }
+  }
+}

@@ -1,0 +1,40 @@
+rules_version = '2';
+
+// Regras de segurança Zero-Trust:
+// Todo acesso a dados (cadastro, CPF, hashes de senha, banco de questões,
+// gabarito, sorteio, correção, tentativas e pesquisa de satisfação) é
+// realizado exclusivamente pela camada de servidor autenticada.
+// Qualquer acesso direto via SDK cliente/navegador ao Firestore é negado.
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Bloqueio global padrão (Global Safety Net)
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // Bloqueio explícito por coleção declarada em firebase-blueprint.json
+    match /candidates/{candidateId} {
+      allow read, write: if false;
+    }
+
+    match /questions/{questionId} {
+      allow read, write: if false;
+    }
+
+    match /attempts/{attemptId} {
+      allow read, write: if false;
+    }
+
+    match /survey_responses/{responseId} {
+      allow read, write: if false;
+    }
+
+    match /survey_receipts/{receiptId} {
+      allow read, write: if false;
+    }
+
+    match /system_config/{configId} {
+      allow read, write: if false;
+    }
+  }
+}
