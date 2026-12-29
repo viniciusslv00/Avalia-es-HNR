@@ -19,12 +19,22 @@ export function AdminAuthView({ onAuthenticated, onNavigateCandidate }: AdminAut
   useEffect(() => {
     let active = true;
     fetch('/api/admin/auth-status')
-      .then((res) => res.json())
+      .then(async (res) => {
+        const contentType = res.headers.get('content-type') || '';
+        if (!res.ok || !contentType.includes('application/json')) {
+          throw new Error('API_UNAVAILABLE');
+        }
+        return (await res.json()) as AdminAuthStatus;
+      })
       .then((data: AdminAuthStatus) => {
         if (active) setStatus(data);
       })
       .catch(() => {
-        if (active) setError('Não foi possível verificar o estado do servidor.');
+        if (active) {
+          setError(
+            'Não foi possível conectar ao servidor da API (/api/admin/auth-status). Verifique se o backend está ativo no ambiente de hospedagem.'
+          );
+        }
       })
       .finally(() => {
         if (active) setLoadingStatus(false);

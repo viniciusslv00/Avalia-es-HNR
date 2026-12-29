@@ -1,5 +1,4 @@
-import fs from 'node:fs';
-import path from 'node:path';
+import { DEFAULT_QUESTIONS, DEFAULT_QUOTE_ARTIFACT_IDS } from './defaultQuestions.ts';
 import { OPTION_KEYS, type OptionKey, type ParsedQuestion } from './validation.ts';
 
 export interface BankDiagnostics {
@@ -14,57 +13,25 @@ export interface BankDiagnostics {
   correctDistribution: Record<OptionKey, number>;
 }
 
-const ATTACHED_BANK_PATH = path.resolve(process.cwd(), 'public/assets/aistudio/quest_es_385b03c6.md');
-
-function cleanDoubleQuotesArtifact(value: string): string {
-  // Normaliza apenas aspas duplas duplicadas de exportação CSV (""termo"" -> "termo")
-  return value.replace(/""/g, '"').trim();
-}
-
 export function loadAttachedQuestionBank(): { questions: ParsedQuestion[]; quoteArtifactIds: string[] } {
-  const raw = fs.readFileSync(ATTACHED_BANK_PATH, 'utf8').replace(/^\uFEFF/, '').trim();
-  const match = raw.match(/const\s+QUESTIONS\s*=\s*(\[[\s\S]*\])\s*;?$/);
-  if (!match) {
-    throw new Error('Não foi possível interpretar o arquivo de questões anexado.');
-  }
-
-  const parsed = JSON.parse(match[1]) as Array<{
-    id?: string;
-    text?: string;
-    options?: Record<string, string>;
-    correct?: string;
-  }>;
-
   const now = new Date().toISOString();
-  const quoteArtifactIds: string[] = [];
+  const questions: ParsedQuestion[] = DEFAULT_QUESTIONS.map((q) => ({
+    id: q.id,
+    text: q.text,
+    options: {
+      A: q.options.A,
+      B: q.options.B,
+      C: q.options.C,
+      D: q.options.D,
+    },
+    correct: q.correct,
+    updatedAt: now,
+  }));
 
-  const questions: ParsedQuestion[] = parsed.map((q) => {
-    const id = String(q.id || '').trim();
-    const rawText = String(q.text || '');
-    const rawOpts = q.options || {};
-    const hasArtifact =
-      rawText.includes('""') ||
-      OPTION_KEYS.some((k) => String(rawOpts[k] || '').includes('""'));
-    if (hasArtifact) {
-      quoteArtifactIds.push(id);
-    }
-
-    const correctUpper = String(q.correct || '').trim().toUpperCase();
-    return {
-      id,
-      text: cleanDoubleQuotesArtifact(rawText),
-      options: {
-        A: cleanDoubleQuotesArtifact(String(rawOpts.A || '')),
-        B: cleanDoubleQuotesArtifact(String(rawOpts.B || '')),
-        C: cleanDoubleQuotesArtifact(String(rawOpts.C || '')),
-        D: cleanDoubleQuotesArtifact(String(rawOpts.D || '')),
-      },
-      correct: OPTION_KEYS.includes(correctUpper as OptionKey) ? (correctUpper as OptionKey) : ('A' as OptionKey),
-      updatedAt: now,
-    };
-  });
-
-  return { questions, quoteArtifactIds };
+  return {
+    questions,
+    quoteArtifactIds: [...DEFAULT_QUOTE_ARTIFACT_IDS],
+  };
 }
 
 function tokenize(text: string): Set<string> {

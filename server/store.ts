@@ -78,7 +78,10 @@ export interface StoreData {
   surveyReceipts: SurveyReceiptRecord[];
 }
 
-const DATA_DIR = path.resolve(process.cwd(), 'data');
+const IS_SERVERLESS = Boolean(process.env.VERCEL || process.env.AWS_LAMBDA_FUNCTION_NAME);
+const DATA_DIR = IS_SERVERLESS
+  ? path.resolve('/tmp', 'nr13-data')
+  : path.resolve(process.cwd(), 'data');
 const STORE_PATH = path.resolve(DATA_DIR, 'store.json');
 
 let memoryStore: StoreData | null = null;
@@ -92,9 +95,9 @@ function ensureDataDir(): void {
 export function getStore(): StoreData {
   if (memoryStore) return memoryStore;
 
-  ensureDataDir();
-  if (fs.existsSync(STORE_PATH)) {
-    try {
+  try {
+    ensureDataDir();
+    if (fs.existsSync(STORE_PATH)) {
       const raw = fs.readFileSync(STORE_PATH, 'utf8');
       const parsed = JSON.parse(raw) as StoreData;
       if (parsed && Array.isArray(parsed.questions) && Array.isArray(parsed.candidates)) {
@@ -114,9 +117,9 @@ export function getStore(): StoreData {
         }
         return memoryStore;
       }
-    } catch (err) {
-      console.error('Falha ao ler data/store.json, recriando base inicial a partir do anexo:', err);
     }
+  } catch (err) {
+    console.error('Falha ao ler store.json, recriando base inicial a partir do anexo:', err);
   }
 
   const { questions, quoteArtifactIds } = loadAttachedQuestionBank();
@@ -136,11 +139,15 @@ export function getStore(): StoreData {
 }
 
 export function saveStore(data: StoreData): void {
-  ensureDataDir();
-  const tempPath = `${STORE_PATH}.${crypto.randomUUID()}.tmp`;
-  fs.writeFileSync(tempPath, JSON.stringify(data, null, 2), { encoding: 'utf8', mode: 0o600 });
-  fs.renameSync(tempPath, STORE_PATH);
   memoryStore = data;
+  try {
+    ensureDataDir();
+    const tempPath = `${STORE_PATH}.${crypto.randomUUID()}.tmp`;
+    fs.writeFileSync(tempPath, JSON.stringify(data, null, 2), { encoding: 'utf8', mode: 0o600 });
+    fs.renameSync(tempPath, STORE_PATH);
+  } catch (err) {
+    console.error('Aviso: não foi possível persistir store.json em disco:', err);
+  }
 }
 
 export function hashAttemptIdForSurvey(attemptId: string): string {
