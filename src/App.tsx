@@ -1,8 +1,9 @@
 import { useCallback, useEffect, useState } from 'react';
+import { signOut } from 'firebase/auth';
 import { AdminAuthView } from './components/AdminAuthView';
 import { AdminDashboard } from './components/AdminDashboard';
 import { CandidatePortal } from './components/CandidatePortal';
-import { testFirestoreConnection } from './firebase';
+import { auth, testFirestoreConnection } from './firebase';
 
 type RoutePath = 'admin' | 'candidate';
 
@@ -16,6 +17,7 @@ export default function App() {
   );
   // Token administrativo mantido estritamente em memória (nunca salvo em localStorage/sessionStorage)
   const [adminToken, setAdminToken] = useState<string | null>(null);
+  const [adminEmail, setAdminEmail] = useState<string | null>(null);
 
   useEffect(() => {
     void testFirestoreConnection();
@@ -37,6 +39,14 @@ export default function App() {
     setRoute(target);
   }, []);
 
+  const handleAdminLogout = useCallback(() => {
+    setAdminToken(null);
+    setAdminEmail(null);
+    void signOut(auth).catch(() => {
+      // Logout local já realizado; falha ao limpar sessão Firebase pode ser ignorada com segurança
+    });
+  }, []);
+
   if (route === 'candidate') {
     return <CandidatePortal />;
   }
@@ -44,7 +54,10 @@ export default function App() {
   if (!adminToken) {
     return (
       <AdminAuthView
-        onAuthenticated={(token) => setAdminToken(token)}
+        onAuthenticated={(token, email) => {
+          setAdminToken(token);
+          setAdminEmail(email ?? null);
+        }}
         onNavigateCandidate={() => navigate('candidate')}
       />
     );
@@ -53,7 +66,8 @@ export default function App() {
   return (
     <AdminDashboard
       token={adminToken}
-      onLogout={() => setAdminToken(null)}
+      adminEmail={adminEmail}
+      onLogout={handleAdminLogout}
       onNavigateCandidate={() => navigate('candidate')}
     />
   );

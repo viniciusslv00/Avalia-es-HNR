@@ -2,17 +2,18 @@ import crypto from 'node:crypto';
 import type { NextFunction, Request, Response } from 'express';
 import { getStore } from './store.ts';
 
-const EPHEMERAL_SECRET = crypto.randomBytes(32).toString('hex');
-
 function getSessionSecret(): string {
   const envSecret = process.env.SESSION_SECRET?.trim();
-  return envSecret && envSecret.length >= 16 ? envSecret : EPHEMERAL_SECRET;
+  if (envSecret && envSecret.length >= 16) return envSecret;
+  // Reaproveita segredo persistido no store compartilhado para que tokens funcionem entre instâncias serverless
+  return getStore().sessionSecret;
 }
 
 export interface SessionPayload {
   role: 'admin' | 'candidate';
   sub: string;
-  pv?: number; // passwordVersion do candidato para invalidação imediata ao trocar senha
+  email?: string;
+  pv?: number;
   exp: number;
 }
 

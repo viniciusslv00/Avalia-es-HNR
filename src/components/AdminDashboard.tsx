@@ -24,6 +24,7 @@ import { AdminSurveyTab } from './AdminSurveyTab';
 
 interface AdminDashboardProps {
   token: string;
+  adminEmail?: string | null;
   onLogout: () => void;
   onNavigateCandidate: () => void;
 }
@@ -36,7 +37,12 @@ const STATUS_LABELS: Record<AdminCandidateRow['status'], string> = {
   concluiu: 'Concluiu',
 };
 
-export function AdminDashboard({ token, onLogout, onNavigateCandidate }: AdminDashboardProps) {
+export function AdminDashboard({
+  token,
+  adminEmail,
+  onLogout,
+  onNavigateCandidate,
+}: AdminDashboardProps) {
   const [activeTab, setActiveTab] = useState<AdminTab>('users');
   const [overview, setOverview] = useState<AdminOverview | null>(null);
   const [candidates, setCandidates] = useState<AdminCandidateRow[]>([]);
@@ -386,6 +392,14 @@ export function AdminDashboard({ token, onLogout, onNavigateCandidate }: AdminDa
           >
             Abrir página da prova
           </button>
+          {(adminEmail || overview?.adminEmail) && (
+            <p
+              className="px-1 pb-1 text-xs text-slate-400 truncate"
+              title={adminEmail || overview?.adminEmail || ''}
+            >
+              {adminEmail || overview?.adminEmail}
+            </p>
+          )}
           <button
             type="button"
             onClick={onLogout}
@@ -487,8 +501,31 @@ export function AdminDashboard({ token, onLogout, onNavigateCandidate }: AdminDa
 
           {activeTab === 'users' && (
             <>
-              {/* Aviso caso ADMIN_PASSWORD não esteja definida via env */}
-              {overview && !overview.adminPasswordFromEnv && (
+              {/* Aviso crítico caso o ambiente serverless esteja sem banco compartilhado */}
+              {overview && overview.persistenceMode === 'ephemeral_tmp' && (
+                <div className="bg-amber-50 border border-amber-300 rounded-xl p-4 text-sm text-amber-950 space-y-1.5">
+                  <p className="font-semibold">
+                    Armazenamento temporário ativo (dados não compartilhados entre computadores)
+                  </p>
+                  <p className="leading-relaxed">
+                    Na Vercel, o diretório temporário local não é mantido entre acessos diferentes.
+                    Para que todos os computadores vejam os mesmos usuários, senhas e resultados,
+                    conecte um banco <strong>Upstash Redis / Vercel KV</strong> no painel de Storage
+                    da Vercel e adicione as variáveis{' '}
+                    <code className="font-mono text-xs bg-amber-100 px-1 py-0.5 rounded">KV_REST_API_URL</code>{' '}
+                    e{' '}
+                    <code className="font-mono text-xs bg-amber-100 px-1 py-0.5 rounded">KV_REST_API_TOKEN</code>{' '}
+                    (ou{' '}
+                    <code className="font-mono text-xs bg-amber-100 px-1 py-0.5 rounded">UPSTASH_REDIS_REST_URL</code>{' '}
+                    e{' '}
+                    <code className="font-mono text-xs bg-amber-100 px-1 py-0.5 rounded">UPSTASH_REDIS_REST_TOKEN</code>),
+                    e depois faça um novo deploy.
+                  </p>
+                </div>
+              )}
+
+              {/* Aviso caso ADMIN_PASSWORD não esteja definida via env (e não esteja logado por Google) */}
+              {overview && !overview.adminPasswordFromEnv && !(adminEmail || overview.adminEmail) && (
                 <div className="bg-amber-50 border border-amber-200 rounded-xl p-4 text-sm text-amber-900">
                   <strong>Configuração recomendada:</strong> antes de publicar, defina a variável de
                   ambiente <code className="font-mono text-xs bg-amber-100 px-1 py-0.5 rounded">ADMIN_PASSWORD</code> no painel de segredos do ambiente. Ela sempre terá prioridade sobre a senha inicial.

@@ -9,12 +9,19 @@ import {
   type AuthedRequest,
 } from './auth.ts';
 import {
+  ALLOWED_ADMIN_DOMAIN,
+  verifyFirebaseGoogleIdToken,
+} from './firebaseToken.ts';
+import {
   analyzeQuestionBank,
   loadAttachedQuestionBank,
 } from './questionBankLoader.ts';
 import {
+  flushStore,
+  getPersistenceMode,
   getStore,
   hashAttemptIdForSurvey,
+  refreshStore,
   saveStore,
   type AttemptQuestionOrder,
   type CandidateRecord,
@@ -169,9 +176,19 @@ export function createApiApp() {
 
   app.use(express.json({ limit: '2mb' }));
 
+  // Sincroniza o banco compartilhado (Upstash Redis / Vercel KV quando configurado) antes de cada rota /api
+  app.use('/api', (req, res, next) => {
+    refreshStore()
+      .then(() => next())
+      .catch((err) => {
+        console.error('Erro ao sincronizar dados:', err);
+        res.status(503).json({ error: 'Armazenamento temporariamente indisponível. Tente novamente.' });
+      });
+  });
+
   // Healthcheck
   app.get('/api/health', (_req, res) => {
-    res.json({ ok: true });
+    res.json({ ok: true, persistenceMode: getPersistenceMode() });
   });
 
   // =========================================================
@@ -183,43 +200,72 @@ export function createApiApp() {
       envConfigured,
       needsSetup: !envConfigured && !hasFallbackHash,
       minPasswordLength: 8,
+      googleAuthEnabled: true,
+      allowedGoogleDomain: ALLOWED_ADMIN_DOMAIN,
+    });
+  });
+
+  // Login administrativo via conta Google verificada (@hnrengenharia.com)
+  app.post('/api/admin/google-login', async (req, res) => {
+    const idToken = typeof req.body?.idToken === 'string' ? req.body.idToken.trim() : '';
+    const verified = await verifyFirebaseGoogleIdToken(idToken);
+    if (!verified.ok) {
+      res.status(verified.status).json({ error: verified.error });
+      return;
+    }
+
+    const token = signSessionToken({
+      role: 'admin',
+      sub: `google:${verified.uid}`,
+      email: verified.email,
+    });
+    res.json({
+      token,
+      email: verified.email,
+      name: verified.name,
     });
   });
 
   // Primeiro acesso atômico: só funciona se ADMIN_PASSWORD estiver vazia E nenhum hash admin existir
-  app.post('/api/admin/setup', (req, res) => {
-    const { envConfigured, hasFallbackHash } = isAdminConfigured();
-    if (envConfigured || hasFallbackHash) {
-      res.status(403).json({
-        error: 'A senha administrativa já está configurada.',
-      });
-      return;
+  app.post('/api/admin/setup', async (req, res) => {
+    try {
+      const { envConfigured, hasFallbackHash } = isAdminConfigured();
+      if (envConfigured || hasFallbackHash) {
+        res.status(403).json({
+          error: 'A senha administrativa já está configurada.',
+        });
+        return;
+      }
+
+      const password = typeof req.body?.password === 'string' ? req.body.password : '';
+      const confirmPassword =
+        typeof req.body?.confirmPassword === 'string' ? req.body.confirmPassword : '';
+
+      if (password.length < 8 || password.length > 128) {
+        res.status(400).json({ error: 'A senha deve ter entre 8 e 128 caracteres.' });
+        return;
+      }
+      if (password !== confirmPassword) {
+        res.status(400).json({ error: 'A confirmação da senha não confere.' });
+        return;
+      }
+
+      const store = getStore();
+      const { hash, salt } = hashPassword(password);
+      store.adminAuth = {
+        passwordHash: hash,
+        passwordSalt: salt,
+        updatedAt: new Date().toISOString(),
+      };
+      saveStore(store);
+      await flushStore();
+
+      const token = signSessionToken({ role: 'admin', sub: 'admin' });
+      res.status(201).json({ token });
+    } catch (err) {
+      console.error('Erro ao salvar senha administrativa:', err);
+      res.status(500).json({ error: 'Falha ao persistir a senha administrativa.' });
     }
-
-    const password = typeof req.body?.password === 'string' ? req.body.password : '';
-    const confirmPassword =
-      typeof req.body?.confirmPassword === 'string' ? req.body.confirmPassword : '';
-
-    if (password.length < 8 || password.length > 128) {
-      res.status(400).json({ error: 'A senha deve ter entre 8 e 128 caracteres.' });
-      return;
-    }
-    if (password !== confirmPassword) {
-      res.status(400).json({ error: 'A confirmação da senha não confere.' });
-      return;
-    }
-
-    const store = getStore();
-    const { hash, salt } = hashPassword(password);
-    store.adminAuth = {
-      passwordHash: hash,
-      passwordSalt: salt,
-      updatedAt: new Date().toISOString(),
-    };
-    saveStore(store);
-
-    const token = signSessionToken({ role: 'admin', sub: 'admin' });
-    res.status(201).json({ token });
   });
 
   app.post('/api/admin/login', (req, res) => {
@@ -282,7 +328,7 @@ export function createApiApp() {
   // =========================================================
   // ROTAS PROTEGIDAS DO PAINEL ADMINISTRATIVO
   // =========================================================
-  app.get('/api/admin/overview', requireAdmin, (_req, res) => {
+  app.get('/api/admin/overview', requireAdmin, (req: AuthedRequest, res: Response) => {
     const store = getStore();
     let notStarted = 0;
     let inProgress = 0;
@@ -324,6 +370,8 @@ export function createApiApp() {
       surveyUnlocked: totalResponses >= SURVEY_MIN_RESPONSES,
       surveyThreshold: SURVEY_MIN_RESPONSES,
       adminPasswordFromEnv: envConfigured,
+      persistenceMode: getPersistenceMode(),
+      adminEmail: req.session?.email ?? null,
     });
   });
 
@@ -399,185 +447,215 @@ export function createApiApp() {
     });
   });
 
-  app.post('/api/admin/candidates', requireAdmin, (req, res) => {
-    const fullName = typeof req.body?.fullName === 'string' ? req.body.fullName.trim().replace(/\s+/g, ' ') : '';
-    const cpfDigits = normalizeCpf(typeof req.body?.cpf === 'string' ? req.body.cpf : '');
+  app.post('/api/admin/candidates', requireAdmin, async (req, res) => {
+    try {
+      const fullName = typeof req.body?.fullName === 'string' ? req.body.fullName.trim().replace(/\s+/g, ' ') : '';
+      const cpfDigits = normalizeCpf(typeof req.body?.cpf === 'string' ? req.body.cpf : '');
 
-    if (fullName.length < 3 || fullName.length > 160) {
-      res.status(400).json({ error: 'Informe o nome completo (mínimo de 3 caracteres).' });
-      return;
-    }
-    if (!isValidCpf(cpfDigits)) {
-      res.status(400).json({ error: 'CPF inválido. Verifique os dígitos verificadores.' });
-      return;
-    }
+      if (fullName.length < 3 || fullName.length > 160) {
+        res.status(400).json({ error: 'Informe o nome completo (mínimo de 3 caracteres).' });
+        return;
+      }
+      if (!isValidCpf(cpfDigits)) {
+        res.status(400).json({ error: 'CPF inválido. Verifique os dígitos verificadores.' });
+        return;
+      }
 
-    const store = getStore();
-    const duplicate = store.candidates.find((c) => c.cpf === cpfDigits);
-    if (duplicate) {
-      res.status(409).json({ error: 'Já existe um usuário cadastrado com este CPF.' });
-      return;
-    }
+      const store = getStore();
+      const duplicate = store.candidates.find((c) => c.cpf === cpfDigits);
+      if (duplicate) {
+        res.status(409).json({ error: 'Já existe um usuário cadastrado com este CPF.' });
+        return;
+      }
 
-    const generatedPassword = generateSecurePassword(8);
-    const { hash, salt } = hashPassword(generatedPassword);
-    const passwordEncrypted = encryptPassword(generatedPassword, store.passwordCipherKey);
-    const now = new Date().toISOString();
+      const generatedPassword = generateSecurePassword(8);
+      const { hash, salt } = hashPassword(generatedPassword);
+      const passwordEncrypted = encryptPassword(generatedPassword, store.passwordCipherKey);
+      const now = new Date().toISOString();
 
-    const record: CandidateRecord = {
-      id: `cand_${crypto.randomBytes(8).toString('hex')}`,
-      fullName,
-      cpf: cpfDigits,
-      passwordHash: hash,
-      passwordSalt: salt,
-      passwordEncrypted,
-      passwordVersion: 1,
-      allowedAttempts: 1,
-      failedLoginCount: 0,
-      lockedUntil: null,
-      createdAt: now,
-      updatedAt: now,
-    };
+      const record: CandidateRecord = {
+        id: `cand_${crypto.randomBytes(8).toString('hex')}`,
+        fullName,
+        cpf: cpfDigits,
+        passwordHash: hash,
+        passwordSalt: salt,
+        passwordEncrypted,
+        passwordVersion: 1,
+        allowedAttempts: 1,
+        failedLoginCount: 0,
+        lockedUntil: null,
+        createdAt: now,
+        updatedAt: now,
+      };
 
-    store.candidates.push(record);
-    saveStore(store);
+      store.candidates.push(record);
+      saveStore(store);
+      await flushStore();
 
-    res.status(201).json({
-      candidate: {
-        id: record.id,
-        fullName: record.fullName,
-        cpfObscured: obscureCpf(record.cpf),
-        password: generatedPassword,
-      },
-    });
-  });
-
-  app.put('/api/admin/candidates/:id', requireAdmin, (req, res) => {
-    const id = req.params.id;
-    if (!isValidId(id)) {
-      res.status(400).json({ error: 'Identificador inválido.' });
-      return;
-    }
-    const fullName = typeof req.body?.fullName === 'string' ? req.body.fullName.trim().replace(/\s+/g, ' ') : '';
-    const cpfDigits = normalizeCpf(typeof req.body?.cpf === 'string' ? req.body.cpf : '');
-
-    if (fullName.length < 3 || fullName.length > 160) {
-      res.status(400).json({ error: 'Informe o nome completo (mínimo de 3 caracteres).' });
-      return;
-    }
-    if (!isValidCpf(cpfDigits)) {
-      res.status(400).json({ error: 'CPF inválido. Verifique os dígitos verificadores.' });
-      return;
-    }
-
-    const store = getStore();
-    const candidate = store.candidates.find((c) => c.id === id);
-    if (!candidate) {
-      res.status(404).json({ error: 'Usuário não encontrado.' });
-      return;
-    }
-
-    const duplicate = store.candidates.find((c) => c.cpf === cpfDigits && c.id !== id);
-    if (duplicate) {
-      res.status(409).json({ error: 'Já existe outro usuário cadastrado com este CPF.' });
-      return;
-    }
-
-    candidate.fullName = fullName;
-    candidate.cpf = cpfDigits;
-    candidate.updatedAt = new Date().toISOString();
-    saveStore(store);
-
-    res.json({
-      candidate: {
-        id: candidate.id,
-        fullName: candidate.fullName,
-        cpfObscured: obscureCpf(candidate.cpf),
-      },
-    });
-  });
-
-  app.delete('/api/admin/candidates/:id', requireAdmin, (req, res) => {
-    const id = req.params.id;
-    if (!isValidId(id)) {
-      res.status(400).json({ error: 'Identificador inválido.' });
-      return;
-    }
-    const store = getStore();
-    const exists = store.candidates.some((c) => c.id === id);
-    if (!exists) {
-      res.status(404).json({ error: 'Usuário não encontrado.' });
-      return;
-    }
-
-    store.candidates = store.candidates.filter((c) => c.id !== id);
-    // Remove apenas tentativas vinculadas ao usuário; respostas da pesquisa são anônimas e permanecem intactas
-    store.attempts = store.attempts.filter((a) => a.candidateId !== id);
-    saveStore(store);
-
-    res.json({ ok: true });
-  });
-
-  app.post('/api/admin/candidates/:id/reset-password', requireAdmin, (req, res) => {
-    const id = req.params.id;
-    if (!isValidId(id)) {
-      res.status(400).json({ error: 'Identificador inválido.' });
-      return;
-    }
-    const store = getStore();
-    const candidate = store.candidates.find((c) => c.id === id);
-    if (!candidate) {
-      res.status(404).json({ error: 'Usuário não encontrado.' });
-      return;
-    }
-
-    const generatedPassword = generateSecurePassword(8);
-    const { hash, salt } = hashPassword(generatedPassword);
-    candidate.passwordHash = hash;
-    candidate.passwordSalt = salt;
-    candidate.passwordEncrypted = encryptPassword(generatedPassword, store.passwordCipherKey);
-    candidate.passwordVersion += 1;
-    candidate.failedLoginCount = 0;
-    candidate.lockedUntil = null;
-    candidate.updatedAt = new Date().toISOString();
-    saveStore(store);
-
-    res.json({
-      candidate: {
-        id: candidate.id,
-        fullName: candidate.fullName,
-        cpfObscured: obscureCpf(candidate.cpf),
-        password: generatedPassword,
-      },
-    });
-  });
-
-  app.post('/api/admin/candidates/:id/allow-retake', requireAdmin, (req, res) => {
-    const id = req.params.id;
-    if (!isValidId(id)) {
-      res.status(400).json({ error: 'Identificador inválido.' });
-      return;
-    }
-    const store = getStore();
-    const candidate = store.candidates.find((c) => c.id === id);
-    if (!candidate) {
-      res.status(404).json({ error: 'Usuário não encontrado.' });
-      return;
-    }
-
-    const info = getCandidateStatus(candidate, store.attempts);
-    if (info.active) {
-      res.status(400).json({
-        error: 'Este usuário possui uma tentativa em andamento. Aguarde a conclusão antes de liberar nova tentativa.',
+      res.status(201).json({
+        candidate: {
+          id: record.id,
+          fullName: record.fullName,
+          cpfObscured: obscureCpf(record.cpf),
+          password: generatedPassword,
+        },
       });
-      return;
+    } catch (err) {
+      console.error('Erro ao cadastrar usuário:', err);
+      res.status(500).json({ error: 'Falha ao salvar usuário no armazenamento.' });
     }
+  });
 
-    candidate.allowedAttempts = Math.max(candidate.allowedAttempts, info.mine.length) + 1;
-    candidate.updatedAt = new Date().toISOString();
-    saveStore(store);
+  app.put('/api/admin/candidates/:id', requireAdmin, async (req, res) => {
+    try {
+      const id = req.params.id;
+      if (!isValidId(id)) {
+        res.status(400).json({ error: 'Identificador inválido.' });
+        return;
+      }
+      const fullName = typeof req.body?.fullName === 'string' ? req.body.fullName.trim().replace(/\s+/g, ' ') : '';
+      const cpfDigits = normalizeCpf(typeof req.body?.cpf === 'string' ? req.body.cpf : '');
 
-    res.json({ allowedAttempts: candidate.allowedAttempts });
+      if (fullName.length < 3 || fullName.length > 160) {
+        res.status(400).json({ error: 'Informe o nome completo (mínimo de 3 caracteres).' });
+        return;
+      }
+      if (!isValidCpf(cpfDigits)) {
+        res.status(400).json({ error: 'CPF inválido. Verifique os dígitos verificadores.' });
+        return;
+      }
+
+      const store = getStore();
+      const candidate = store.candidates.find((c) => c.id === id);
+      if (!candidate) {
+        res.status(404).json({ error: 'Usuário não encontrado.' });
+        return;
+      }
+
+      const duplicate = store.candidates.find((c) => c.cpf === cpfDigits && c.id !== id);
+      if (duplicate) {
+        res.status(409).json({ error: 'Já existe outro usuário cadastrado com este CPF.' });
+        return;
+      }
+
+      candidate.fullName = fullName;
+      candidate.cpf = cpfDigits;
+      candidate.updatedAt = new Date().toISOString();
+      saveStore(store);
+      await flushStore();
+
+      res.json({
+        candidate: {
+          id: candidate.id,
+          fullName: candidate.fullName,
+          cpfObscured: obscureCpf(candidate.cpf),
+        },
+      });
+    } catch (err) {
+      console.error('Erro ao atualizar usuário:', err);
+      res.status(500).json({ error: 'Falha ao atualizar usuário no armazenamento.' });
+    }
+  });
+
+  app.delete('/api/admin/candidates/:id', requireAdmin, async (req, res) => {
+    try {
+      const id = req.params.id;
+      if (!isValidId(id)) {
+        res.status(400).json({ error: 'Identificador inválido.' });
+        return;
+      }
+      const store = getStore();
+      const exists = store.candidates.some((c) => c.id === id);
+      if (!exists) {
+        res.status(404).json({ error: 'Usuário não encontrado.' });
+        return;
+      }
+
+      store.candidates = store.candidates.filter((c) => c.id !== id);
+      // Remove apenas tentativas vinculadas ao usuário; respostas da pesquisa são anônimas e permanecem intactas
+      store.attempts = store.attempts.filter((a) => a.candidateId !== id);
+      saveStore(store);
+      await flushStore();
+
+      res.json({ ok: true });
+    } catch (err) {
+      console.error('Erro ao excluir usuário:', err);
+      res.status(500).json({ error: 'Falha ao excluir usuário no armazenamento.' });
+    }
+  });
+
+  app.post('/api/admin/candidates/:id/reset-password', requireAdmin, async (req, res) => {
+    try {
+      const id = req.params.id;
+      if (!isValidId(id)) {
+        res.status(400).json({ error: 'Identificador inválido.' });
+        return;
+      }
+      const store = getStore();
+      const candidate = store.candidates.find((c) => c.id === id);
+      if (!candidate) {
+        res.status(404).json({ error: 'Usuário não encontrado.' });
+        return;
+      }
+
+      const generatedPassword = generateSecurePassword(8);
+      const { hash, salt } = hashPassword(generatedPassword);
+      candidate.passwordHash = hash;
+      candidate.passwordSalt = salt;
+      candidate.passwordEncrypted = encryptPassword(generatedPassword, store.passwordCipherKey);
+      candidate.passwordVersion += 1;
+      candidate.failedLoginCount = 0;
+      candidate.lockedUntil = null;
+      candidate.updatedAt = new Date().toISOString();
+      saveStore(store);
+      await flushStore();
+
+      res.json({
+        candidate: {
+          id: candidate.id,
+          fullName: candidate.fullName,
+          cpfObscured: obscureCpf(candidate.cpf),
+          password: generatedPassword,
+        },
+      });
+    } catch (err) {
+      console.error('Erro ao gerar nova senha:', err);
+      res.status(500).json({ error: 'Falha ao salvar nova senha no armazenamento.' });
+    }
+  });
+
+  app.post('/api/admin/candidates/:id/allow-retake', requireAdmin, async (req, res) => {
+    try {
+      const id = req.params.id;
+      if (!isValidId(id)) {
+        res.status(400).json({ error: 'Identificador inválido.' });
+        return;
+      }
+      const store = getStore();
+      const candidate = store.candidates.find((c) => c.id === id);
+      if (!candidate) {
+        res.status(404).json({ error: 'Usuário não encontrado.' });
+        return;
+      }
+
+      const info = getCandidateStatus(candidate, store.attempts);
+      if (info.active) {
+        res.status(400).json({
+          error: 'Este usuário possui uma tentativa em andamento. Aguarde a conclusão antes de liberar nova tentativa.',
+        });
+        return;
+      }
+
+      candidate.allowedAttempts = Math.max(candidate.allowedAttempts, info.mine.length) + 1;
+      candidate.updatedAt = new Date().toISOString();
+      saveStore(store);
+      await flushStore();
+
+      res.json({ allowedAttempts: candidate.allowedAttempts });
+    } catch (err) {
+      console.error('Erro ao liberar nova tentativa:', err);
+      res.status(500).json({ error: 'Falha ao liberar nova tentativa no armazenamento.' });
+    }
   });
 
   app.get('/api/admin/export-csv', requireAdmin, (_req, res) => {
@@ -668,80 +746,92 @@ export function createApiApp() {
     });
   });
 
-  app.post('/api/admin/questions/import-csv', requireAdmin, (req, res) => {
-    const csvContent = typeof req.body?.csvContent === 'string' ? req.body.csvContent : '';
-    const mode = req.body?.mode === 'upsert' ? 'upsert' : 'replace';
+  app.post('/api/admin/questions/import-csv', requireAdmin, async (req, res) => {
+    try {
+      const csvContent = typeof req.body?.csvContent === 'string' ? req.body.csvContent : '';
+      const mode = req.body?.mode === 'upsert' ? 'upsert' : 'replace';
 
-    const parsed = parseQuestionsCsv(csvContent);
-    if (parsed.errors.length > 0) {
-      res.status(400).json({
-        error: 'Foram encontrados erros no CSV. Nenhuma alteração foi aplicada.',
-        errors: parsed.errors.slice(0, 30),
-      });
-      return;
-    }
-
-    const store = getStore();
-    let nextQuestions = store.questions;
-
-    if (mode === 'replace') {
-      if (parsed.questions.length < EXAM_QUESTION_COUNT) {
+      const parsed = parseQuestionsCsv(csvContent);
+      if (parsed.errors.length > 0) {
         res.status(400).json({
-          error: `O banco precisa ter pelo menos ${EXAM_QUESTION_COUNT} questões para sortear a prova (arquivo contém ${parsed.questions.length}).`,
-          errors: [],
+          error: 'Foram encontrados erros no CSV. Nenhuma alteração foi aplicada.',
+          errors: parsed.errors.slice(0, 30),
         });
         return;
       }
-      nextQuestions = parsed.questions;
-    } else {
-      const map = new Map(store.questions.map((q) => [q.id, q]));
-      for (const incomingQ of parsed.questions) {
-        map.set(incomingQ.id, incomingQ);
-      }
-      nextQuestions = Array.from(map.values());
-    }
 
-    // Impede duplicidade de enunciado mesmo no modo upsert
-    const seenText = new Map<string, string>();
-    const dupErrors: string[] = [];
-    for (const q of nextQuestions) {
-      const norm = q.text.toLowerCase().replace(/\s+/g, ' ').trim();
-      if (seenText.has(norm) && seenText.get(norm) !== q.id) {
-        dupErrors.push(`Enunciado duplicado entre ID ${seenText.get(norm)} e ID ${q.id}.`);
+      const store = getStore();
+      let nextQuestions = store.questions;
+
+      if (mode === 'replace') {
+        if (parsed.questions.length < EXAM_QUESTION_COUNT) {
+          res.status(400).json({
+            error: `O banco precisa ter ao menos ${EXAM_QUESTION_COUNT} questões para sortear a prova (arquivo contém ${parsed.questions.length}).`,
+            errors: [],
+          });
+          return;
+        }
+        nextQuestions = parsed.questions;
       } else {
-        seenText.set(norm, q.id);
+        const map = new Map(store.questions.map((q) => [q.id, q]));
+        for (const incomingQ of parsed.questions) {
+          map.set(incomingQ.id, incomingQ);
+        }
+        nextQuestions = Array.from(map.values());
       }
-    }
-    if (dupErrors.length > 0) {
-      res.status(400).json({
-        error: 'A importação criaria enunciados duplicados no banco.',
-        errors: dupErrors.slice(0, 20),
+
+      // Impede duplicidade de enunciado mesmo no modo upsert
+      const seenText = new Map<string, string>();
+      const dupErrors: string[] = [];
+      for (const q of nextQuestions) {
+        const norm = q.text.toLowerCase().replace(/\s+/g, ' ').trim();
+        if (seenText.has(norm) && seenText.get(norm) !== q.id) {
+          dupErrors.push(`Enunciado duplicado entre ID ${seenText.get(norm)} e ID ${q.id}.`);
+        } else {
+          seenText.set(norm, q.id);
+        }
+      }
+      if (dupErrors.length > 0) {
+        res.status(400).json({
+          error: 'A importação criaria enunciados duplicados no banco.',
+          errors: dupErrors.slice(0, 20),
+        });
+        return;
+      }
+
+      store.questions = nextQuestions;
+      store.initialQuoteArtifacts = [];
+      saveStore(store);
+      await flushStore();
+
+      const diagnostics = analyzeQuestionBank(store.questions, []);
+      res.json({
+        importedCount: parsed.questions.length,
+        totalQuestions: store.questions.length,
+        diagnostics,
       });
-      return;
+    } catch (err) {
+      console.error('Erro ao importar CSV de questões:', err);
+      res.status(500).json({ error: 'Falha ao salvar o banco de questões no armazenamento.' });
     }
-
-    store.questions = nextQuestions;
-    store.initialQuoteArtifacts = [];
-    saveStore(store);
-
-    const diagnostics = analyzeQuestionBank(store.questions, []);
-    res.json({
-      importedCount: parsed.questions.length,
-      totalQuestions: store.questions.length,
-      diagnostics,
-    });
   });
 
-  app.post('/api/admin/questions/reset-seed', requireAdmin, (_req, res) => {
-    const { questions, quoteArtifactIds } = loadAttachedQuestionBank();
-    const store = getStore();
-    store.questions = questions;
-    store.initialQuoteArtifacts = quoteArtifactIds;
-    saveStore(store);
-    res.json({
-      totalQuestions: store.questions.length,
-      diagnostics: analyzeQuestionBank(store.questions, quoteArtifactIds),
-    });
+  app.post('/api/admin/questions/reset-seed', requireAdmin, async (_req, res) => {
+    try {
+      const { questions, quoteArtifactIds } = loadAttachedQuestionBank();
+      const store = getStore();
+      store.questions = questions;
+      store.initialQuoteArtifacts = quoteArtifactIds;
+      saveStore(store);
+      await flushStore();
+      res.json({
+        totalQuestions: store.questions.length,
+        diagnostics: analyzeQuestionBank(store.questions, quoteArtifactIds),
+      });
+    } catch (err) {
+      console.error('Erro ao restaurar banco de questões:', err);
+      res.status(500).json({ error: 'Falha ao restaurar o banco de questões.' });
+    }
   });
 
   app.get('/api/admin/questions/export-csv', requireAdmin, (_req, res) => {
@@ -834,98 +924,106 @@ export function createApiApp() {
   // =========================================================
   // LOGIN DO AVALIADO E EXECUÇÃO DA PROVA
   // =========================================================
-  app.post('/api/candidate/login', (req, res) => {
-    const cpfDigits = normalizeCpf(typeof req.body?.cpf === 'string' ? req.body.cpf : '');
-    const password = typeof req.body?.password === 'string' ? req.body.password : '';
-    const lgpdAccepted = Boolean(req.body?.lgpdAccepted);
+  app.post('/api/candidate/login', async (req, res) => {
+    try {
+      const cpfDigits = normalizeCpf(typeof req.body?.cpf === 'string' ? req.body.cpf : '');
+      const password = typeof req.body?.password === 'string' ? req.body.password : '';
+      const lgpdAccepted = Boolean(req.body?.lgpdAccepted);
 
-    if (!lgpdAccepted) {
-      res.status(400).json({ error: 'Confirme a ciência do aviso de privacidade (LGPD) para acessar.' });
-      return;
-    }
-    if (!isValidCpf(cpfDigits)) {
-      res.status(400).json({ error: 'CPF inválido. Verifique os dígitos digitados.' });
-      return;
-    }
-    if (!password) {
-      res.status(400).json({ error: 'Informe sua senha de acesso.' });
-      return;
-    }
+      if (!lgpdAccepted) {
+        res.status(400).json({ error: 'Confirme a ciência do aviso de privacidade (LGPD) para acessar.' });
+        return;
+      }
+      if (!isValidCpf(cpfDigits)) {
+        res.status(400).json({ error: 'CPF inválido. Verifique os dígitos digitados.' });
+        return;
+      }
+      if (!password) {
+        res.status(400).json({ error: 'Informe sua senha de acesso.' });
+        return;
+      }
 
-    const store = getStore();
-    const now = Date.now();
-    const candidate = store.candidates.find((c) => c.cpf === cpfDigits);
+      const store = getStore();
+      const now = Date.now();
+      const candidate = store.candidates.find((c) => c.cpf === cpfDigits);
 
-    if (!candidate) {
-      const cpfKey = crypto.createHash('sha256').update(cpfDigits).digest('hex').slice(0, 24);
-      const lock = unknownCpfLockouts.get(cpfKey);
-      if (lock && lock.lockedUntil > now) {
-        const remainingSeconds = Math.ceil((lock.lockedUntil - now) / 1000);
+      if (!candidate) {
+        const cpfKey = crypto.createHash('sha256').update(cpfDigits).digest('hex').slice(0, 24);
+        const lock = unknownCpfLockouts.get(cpfKey);
+        if (lock && lock.lockedUntil > now) {
+          const remainingSeconds = Math.ceil((lock.lockedUntil - now) / 1000);
+          res.status(429).json({
+            error: `Acesso temporariamente bloqueado. Tente novamente em ${Math.ceil(remainingSeconds / 60)} min.`,
+            remainingSeconds,
+          });
+          return;
+        }
+        const nextFails = (lock?.failures || 0) + 1;
+        if (nextFails >= MAX_LOGIN_FAILURES) {
+          unknownCpfLockouts.set(cpfKey, { failures: 0, lockedUntil: now + CANDIDATE_LOCK_MS });
+          res.status(429).json({
+            error: 'Acesso temporariamente bloqueado por 15 minutos após 5 tentativas incorretas.',
+            remainingSeconds: Math.ceil(CANDIDATE_LOCK_MS / 1000),
+          });
+          return;
+        }
+        unknownCpfLockouts.set(cpfKey, { failures: nextFails, lockedUntil: 0 });
+        res.status(401).json({
+          error: `CPF ou senha incorretos. Tentativas restantes: ${MAX_LOGIN_FAILURES - nextFails}.`,
+        });
+        return;
+      }
+
+      if (candidate.lockedUntil && new Date(candidate.lockedUntil).getTime() > now) {
+        const remainingSeconds = Math.ceil((new Date(candidate.lockedUntil).getTime() - now) / 1000);
         res.status(429).json({
-          error: `Acesso temporariamente bloqueado. Tente novamente em ${Math.ceil(remainingSeconds / 60)} min.`,
+          error: `Acesso temporariamente bloqueado por excesso de erros. Aguarde ${Math.ceil(remainingSeconds / 60)} min.`,
           remainingSeconds,
         });
         return;
       }
-      const nextFails = (lock?.failures || 0) + 1;
-      if (nextFails >= MAX_LOGIN_FAILURES) {
-        unknownCpfLockouts.set(cpfKey, { failures: 0, lockedUntil: now + CANDIDATE_LOCK_MS });
-        res.status(429).json({
-          error: 'Acesso temporariamente bloqueado por 15 minutos após 5 tentativas incorretas.',
-          remainingSeconds: Math.ceil(CANDIDATE_LOCK_MS / 1000),
-        });
-        return;
-      }
-      unknownCpfLockouts.set(cpfKey, { failures: nextFails, lockedUntil: 0 });
-      res.status(401).json({
-        error: `CPF ou senha incorretos. Tentativas restantes: ${MAX_LOGIN_FAILURES - nextFails}.`,
-      });
-      return;
-    }
 
-    if (candidate.lockedUntil && new Date(candidate.lockedUntil).getTime() > now) {
-      const remainingSeconds = Math.ceil((new Date(candidate.lockedUntil).getTime() - now) / 1000);
-      res.status(429).json({
-        error: `Acesso temporariamente bloqueado por excesso de erros. Aguarde ${Math.ceil(remainingSeconds / 60)} min.`,
-        remainingSeconds,
-      });
-      return;
-    }
-
-    const valid = verifyPassword(password, candidate.passwordHash, candidate.passwordSalt);
-    if (!valid) {
-      candidate.failedLoginCount = (candidate.failedLoginCount || 0) + 1;
-      if (candidate.failedLoginCount >= MAX_LOGIN_FAILURES) {
-        candidate.failedLoginCount = 0;
-        candidate.lockedUntil = new Date(now + CANDIDATE_LOCK_MS).toISOString();
+      const valid = verifyPassword(password, candidate.passwordHash, candidate.passwordSalt);
+      if (!valid) {
+        candidate.failedLoginCount = (candidate.failedLoginCount || 0) + 1;
+        if (candidate.failedLoginCount >= MAX_LOGIN_FAILURES) {
+          candidate.failedLoginCount = 0;
+          candidate.lockedUntil = new Date(now + CANDIDATE_LOCK_MS).toISOString();
+          candidate.updatedAt = new Date().toISOString();
+          saveStore(store);
+          await flushStore();
+          res.status(429).json({
+            error: 'Acesso bloqueado por 15 minutos após 5 tentativas incorretas.',
+            remainingSeconds: Math.ceil(CANDIDATE_LOCK_MS / 1000),
+          });
+          return;
+        }
         candidate.updatedAt = new Date().toISOString();
         saveStore(store);
-        res.status(429).json({
-          error: 'Acesso bloqueado por 15 minutos após 5 tentativas incorretas.',
-          remainingSeconds: Math.ceil(CANDIDATE_LOCK_MS / 1000),
+        await flushStore();
+        res.status(401).json({
+          error: `CPF ou senha incorretos. Tentativas restantes: ${MAX_LOGIN_FAILURES - candidate.failedLoginCount}.`,
         });
         return;
       }
+
+      candidate.failedLoginCount = 0;
+      candidate.lockedUntil = null;
       candidate.updatedAt = new Date().toISOString();
       saveStore(store);
-      res.status(401).json({
-        error: `CPF ou senha incorretos. Tentativas restantes: ${MAX_LOGIN_FAILURES - candidate.failedLoginCount}.`,
+      await flushStore();
+
+      const token = signSessionToken({
+        role: 'candidate',
+        sub: candidate.id,
+        pv: candidate.passwordVersion,
       });
-      return;
+
+      res.json({ token });
+    } catch (err) {
+      console.error('Erro no login do avaliado:', err);
+      res.status(500).json({ error: 'Erro interno ao processar o login.' });
     }
-
-    candidate.failedLoginCount = 0;
-    candidate.lockedUntil = null;
-    candidate.updatedAt = new Date().toISOString();
-    saveStore(store);
-
-    const token = signSessionToken({
-      role: 'candidate',
-      sub: candidate.id,
-      pv: candidate.passwordVersion,
-    });
-
-    res.json({ token });
   });
 
   app.get('/api/candidate/state', requireCandidate, (req: AuthedRequest, res: Response) => {
@@ -949,15 +1047,25 @@ export function createApiApp() {
         }
       : null;
 
-    // Nota, acertos e status de aprovação ficam restritos exclusivamente ao painel administrativo
-    const history = info.completed.map((a) => ({
-      id: a.id,
-      attemptNumber: a.attemptNumber,
-      totalQuestions: a.totalQuestions,
-      startedAt: a.startedAt,
-      finishedAt: a.finishedAt,
-      surveySubmitted: receiptHashes.has(hashAttemptIdForSurvey(a.id)),
-    }));
+    // A nota, os acertos e o status de aprovação são liberados apenas após a pesquisa obrigatória
+    const history = info.completed.map((a) => {
+      const surveySubmitted = receiptHashes.has(hashAttemptIdForSurvey(a.id));
+      return {
+        id: a.id,
+        attemptNumber: a.attemptNumber,
+        totalQuestions: a.totalQuestions,
+        startedAt: a.startedAt,
+        finishedAt: a.finishedAt,
+        surveySubmitted,
+        ...(surveySubmitted
+          ? {
+              score: a.score,
+              correctCount: a.correctCount,
+              passed: a.passed,
+            }
+          : {}),
+      };
+    });
 
     const pendingSurveyAttemptId =
       history.find((h) => !h.surveySubmitted)?.id ?? null;
@@ -989,257 +1097,352 @@ export function createApiApp() {
     });
   });
 
-  app.post('/api/candidate/start-exam', requireCandidate, (req: AuthedRequest, res: Response) => {
-    const store = getStore();
-    const candidate = store.candidates.find((c) => c.id === req.session!.sub)!;
-    const info = getCandidateStatus(candidate, store.attempts);
+  app.post('/api/candidate/start-exam', requireCandidate, async (req: AuthedRequest, res: Response) => {
+    try {
+      const store = getStore();
+      const candidate = store.candidates.find((c) => c.id === req.session!.sub)!;
+      const info = getCandidateStatus(candidate, store.attempts);
 
-    if (info.active) {
+      if (info.active) {
+        const questionMap = new Map(
+          store.questions.map((q) => [q.id, { id: q.id, text: q.text, options: q.options }])
+        );
+        res.json({
+          resumed: true,
+          activeAttempt: {
+            id: info.active.id,
+            attemptNumber: info.active.attemptNumber,
+            startedAt: info.active.startedAt,
+            totalQuestions: info.active.totalQuestions,
+            questions: buildPublicAttemptQuestions(info.active, questionMap),
+            answers: info.active.answers,
+          },
+        });
+        return;
+      }
+
+      const receiptHashes = new Set(store.surveyReceipts.map((r) => r.attemptIdHash));
+      const hasPendingSurvey = info.completed.some(
+        (a) => !receiptHashes.has(hashAttemptIdForSurvey(a.id))
+      );
+      if (hasPendingSurvey) {
+        res.status(403).json({
+          error: 'Conclua a pesquisa de satisfação obrigatória da tentativa anterior antes de iniciar outra.',
+        });
+        return;
+      }
+
+      if (info.mine.length >= candidate.allowedAttempts) {
+        res.status(403).json({
+          error: 'Prova já realizada, para nova tentativa contate o suporte através do E-mail: engenharia@hnrengenharia.com',
+        });
+        return;
+      }
+
+      if (store.questions.length < EXAM_QUESTION_COUNT) {
+        res.status(503).json({
+          error: `O banco de questões precisa ter ao menos ${EXAM_QUESTION_COUNT} questões cadastradas pelo administrador.`,
+        });
+        return;
+      }
+
+      // Sorteia 20 questões aleatórias e embaralha a ordem das questões e das alternativas
+      const selected = shuffleArray(store.questions).slice(0, EXAM_QUESTION_COUNT);
+      const questionOrder: AttemptQuestionOrder[] = selected.map((q) => ({
+        questionId: q.id,
+        optionOrder: shuffleArray([...OPTION_KEYS]),
+      }));
+
+      const attempt: ExamAttemptRecord = {
+        id: `att_${crypto.randomBytes(8).toString('hex')}`,
+        candidateId: candidate.id,
+        attemptNumber: info.mine.length + 1,
+        status: 'in_progress',
+        questionOrder,
+        answers: {},
+        score: null,
+        correctCount: null,
+        totalQuestions: EXAM_QUESTION_COUNT,
+        passed: null,
+        startedAt: new Date().toISOString(),
+        finishedAt: null,
+      };
+
+      store.attempts.push(attempt);
+      saveStore(store);
+      await flushStore();
+
       const questionMap = new Map(
         store.questions.map((q) => [q.id, { id: q.id, text: q.text, options: q.options }])
       );
-      res.json({
-        resumed: true,
+
+      res.status(201).json({
+        resumed: false,
         activeAttempt: {
-          id: info.active.id,
-          attemptNumber: info.active.attemptNumber,
-          startedAt: info.active.startedAt,
-          totalQuestions: info.active.totalQuestions,
-          questions: buildPublicAttemptQuestions(info.active, questionMap),
-          answers: info.active.answers,
+          id: attempt.id,
+          attemptNumber: attempt.attemptNumber,
+          startedAt: attempt.startedAt,
+          totalQuestions: attempt.totalQuestions,
+          questions: buildPublicAttemptQuestions(attempt, questionMap),
+          answers: attempt.answers,
         },
       });
-      return;
+    } catch (err) {
+      console.error('Erro ao iniciar prova:', err);
+      res.status(500).json({ error: 'Falha ao iniciar a avaliação no armazenamento.' });
     }
-
-    const receiptHashes = new Set(store.surveyReceipts.map((r) => r.attemptIdHash));
-    const hasPendingSurvey = info.completed.some(
-      (a) => !receiptHashes.has(hashAttemptIdForSurvey(a.id))
-    );
-    if (hasPendingSurvey) {
-      res.status(403).json({
-        error: 'Conclua a pesquisa de satisfação obrigatória da tentativa anterior antes de iniciar outra.',
-      });
-      return;
-    }
-
-    if (info.mine.length >= candidate.allowedAttempts) {
-      res.status(403).json({
-        error: 'Você já utilizou todas as tentativas liberadas. Solicite ao administrador caso precise de nova tentativa.',
-      });
-      return;
-    }
-
-    if (store.questions.length < EXAM_QUESTION_COUNT) {
-      res.status(503).json({
-        error: `O banco de questões precisa ter ao menos ${EXAM_QUESTION_COUNT} questões cadastradas pelo administrador.`,
-      });
-      return;
-    }
-
-    // Sorteia 20 questões aleatórias e embaralha a ordem das questões e das alternativas
-    const selected = shuffleArray(store.questions).slice(0, EXAM_QUESTION_COUNT);
-    const questionOrder: AttemptQuestionOrder[] = selected.map((q) => ({
-      questionId: q.id,
-      optionOrder: shuffleArray([...OPTION_KEYS]),
-    }));
-
-    const attempt: ExamAttemptRecord = {
-      id: `att_${crypto.randomBytes(8).toString('hex')}`,
-      candidateId: candidate.id,
-      attemptNumber: info.mine.length + 1,
-      status: 'in_progress',
-      questionOrder,
-      answers: {},
-      score: null,
-      correctCount: null,
-      totalQuestions: EXAM_QUESTION_COUNT,
-      passed: null,
-      startedAt: new Date().toISOString(),
-      finishedAt: null,
-    };
-
-    store.attempts.push(attempt);
-    saveStore(store);
-
-    const questionMap = new Map(
-      store.questions.map((q) => [q.id, { id: q.id, text: q.text, options: q.options }])
-    );
-
-    res.status(201).json({
-      resumed: false,
-      activeAttempt: {
-        id: attempt.id,
-        attemptNumber: attempt.attemptNumber,
-        startedAt: attempt.startedAt,
-        totalQuestions: attempt.totalQuestions,
-        questions: buildPublicAttemptQuestions(attempt, questionMap),
-        answers: attempt.answers,
-      },
-    });
   });
 
-  app.put('/api/candidate/answer', requireCandidate, (req: AuthedRequest, res: Response) => {
-    const questionId = typeof req.body?.questionId === 'string' ? req.body.questionId.trim() : '';
-    const displayKey = typeof req.body?.option === 'string' ? req.body.option.trim().toUpperCase() : '';
+  app.put('/api/candidate/answer', requireCandidate, async (req: AuthedRequest, res: Response) => {
+    try {
+      const questionId = typeof req.body?.questionId === 'string' ? req.body.questionId.trim() : '';
+      const displayKey = typeof req.body?.option === 'string' ? req.body.option.trim().toUpperCase() : '';
 
-    if (!questionId || !OPTION_KEYS.includes(displayKey as OptionKey)) {
-      res.status(400).json({ error: 'Resposta inválida.' });
-      return;
-    }
-
-    const store = getStore();
-    const attempt = store.attempts.find(
-      (a) => a.candidateId === req.session!.sub && a.status === 'in_progress'
-    );
-    if (!attempt) {
-      res.status(404).json({ error: 'Nenhuma tentativa em andamento encontrada.' });
-      return;
-    }
-
-    const inExam = attempt.questionOrder.some((q) => q.questionId === questionId);
-    if (!inExam) {
-      res.status(400).json({ error: 'Esta questão não pertence à tentativa atual.' });
-      return;
-    }
-
-    attempt.answers[questionId] = displayKey as OptionKey;
-    saveStore(store);
-
-    res.json({
-      saved: true,
-      answeredCount: Object.keys(attempt.answers).length,
-      totalQuestions: attempt.totalQuestions,
-    });
-  });
-
-  app.post('/api/candidate/finish-exam', requireCandidate, (req: AuthedRequest, res: Response) => {
-    const store = getStore();
-    const attempt = store.attempts.find(
-      (a) => a.candidateId === req.session!.sub && a.status === 'in_progress'
-    );
-    if (!attempt) {
-      res.status(404).json({ error: 'Nenhuma tentativa em andamento para finalizar.' });
-      return;
-    }
-
-    const unanswered = attempt.questionOrder.filter((q) => !attempt.answers[q.questionId]);
-    if (unanswered.length > 0) {
-      res.status(400).json({
-        error: `Responda todas as ${attempt.totalQuestions} questões antes de enviar (faltam ${unanswered.length}).`,
-        missingCount: unanswered.length,
-      });
-      return;
-    }
-
-    const questionMap = new Map(store.questions.map((q) => [q.id, q]));
-    let correctCount = 0;
-
-    for (const item of attempt.questionOrder) {
-      const q = questionMap.get(item.questionId);
-      const selectedDisplayKey = attempt.answers[item.questionId];
-      const displayIdx = OPTION_KEYS.indexOf(selectedDisplayKey);
-      const originalChosenKey = displayIdx >= 0 ? item.optionOrder[displayIdx] : null;
-      if (q && originalChosenKey === q.correct) {
-        correctCount += 1;
+      if (!questionId || !OPTION_KEYS.includes(displayKey as OptionKey)) {
+        res.status(400).json({ error: 'Resposta inválida.' });
+        return;
       }
-    }
 
-    const score = Number(((correctCount / attempt.totalQuestions) * 100).toFixed(1));
-    const passed = score >= PASSING_SCORE;
+      const store = getStore();
+      const attempt = store.attempts.find(
+        (a) => a.candidateId === req.session!.sub && a.status === 'in_progress'
+      );
+      if (!attempt) {
+        res.status(404).json({ error: 'Nenhuma tentativa em andamento encontrada.' });
+        return;
+      }
 
-    attempt.correctCount = correctCount;
-    attempt.score = score;
-    attempt.passed = passed;
-    attempt.status = 'completed';
-    attempt.finishedAt = new Date().toISOString();
-    saveStore(store);
+      const inExam = attempt.questionOrder.some((q) => q.questionId === questionId);
+      if (!inExam) {
+        res.status(400).json({ error: 'Esta questão não pertence à tentativa atual.' });
+        return;
+      }
 
-    // Nota e resultado ficam salvos no servidor e exibidos somente no painel administrativo
-    res.json({
-      result: {
-        id: attempt.id,
-        attemptNumber: attempt.attemptNumber,
+      attempt.answers[questionId] = displayKey as OptionKey;
+      saveStore(store);
+      await flushStore();
+
+      res.json({
+        saved: true,
+        answeredCount: Object.keys(attempt.answers).length,
         totalQuestions: attempt.totalQuestions,
-        finishedAt: attempt.finishedAt,
-        surveyRequired: true,
-      },
-    });
+      });
+    } catch (err) {
+      console.error('Erro ao salvar resposta:', err);
+      res.status(500).json({ error: 'Falha ao salvar a resposta. Tente novamente.' });
+    }
   });
 
-  app.post('/api/candidate/survey', requireCandidate, (req: AuthedRequest, res: Response) => {
-    const {
-      attemptId,
-      clarity,
-      adequacy,
-      usability,
-      timePace,
-      environment,
-      leadershipSupport,
-      workUtility,
-      comment,
-    } = req.body || {};
+  app.post('/api/candidate/finish-exam', requireCandidate, async (req: AuthedRequest, res: Response) => {
+    try {
+      const store = getStore();
+      const attempt = store.attempts.find(
+        (a) => a.candidateId === req.session!.sub && a.status === 'in_progress'
+      );
+      if (!attempt) {
+        res.status(404).json({ error: 'Nenhuma tentativa em andamento para finalizar.' });
+        return;
+      }
 
-    if (typeof attemptId !== 'string' || !isValidId(attemptId)) {
+      const unanswered = attempt.questionOrder.filter((q) => !attempt.answers[q.questionId]);
+      if (unanswered.length > 0) {
+        res.status(400).json({
+          error: `Responda todas as ${attempt.totalQuestions} questões antes de enviar (faltam ${unanswered.length}).`,
+          missingCount: unanswered.length,
+        });
+        return;
+      }
+
+      const questionMap = new Map(store.questions.map((q) => [q.id, q]));
+      let correctCount = 0;
+
+      for (const item of attempt.questionOrder) {
+        const q = questionMap.get(item.questionId);
+        const selectedDisplayKey = attempt.answers[item.questionId];
+        const displayIdx = OPTION_KEYS.indexOf(selectedDisplayKey);
+        const originalChosenKey = displayIdx >= 0 ? item.optionOrder[displayIdx] : null;
+        if (q && originalChosenKey === q.correct) {
+          correctCount += 1;
+        }
+      }
+
+      const score = Number(((correctCount / attempt.totalQuestions) * 100).toFixed(1));
+      const passed = score >= PASSING_SCORE;
+
+      attempt.correctCount = correctCount;
+      attempt.score = score;
+      attempt.passed = passed;
+      attempt.status = 'completed';
+      attempt.finishedAt = new Date().toISOString();
+      saveStore(store);
+      await flushStore();
+
+      // A nota e a revisão ficam disponíveis imediatamente após o envio da pesquisa de satisfação obrigatória
+      res.json({
+        result: {
+          id: attempt.id,
+          attemptNumber: attempt.attemptNumber,
+          totalQuestions: attempt.totalQuestions,
+          finishedAt: attempt.finishedAt,
+          surveyRequired: true,
+        },
+      });
+    } catch (err) {
+      console.error('Erro ao finalizar prova:', err);
+      res.status(500).json({ error: 'Falha ao finalizar a avaliação no armazenamento.' });
+    }
+  });
+
+  app.get('/api/candidate/attempts/:attemptId/review', requireCandidate, (req: AuthedRequest, res: Response) => {
+    const attemptId = req.params.attemptId;
+    if (!isValidId(attemptId)) {
       res.status(400).json({ error: 'Tentativa inválida.' });
       return;
     }
-
-    if (
-      !isValidRating(clarity) ||
-      !isValidRating(adequacy) ||
-      !isValidRating(usability) ||
-      !isValidRating(timePace) ||
-      !isValidRating(environment) ||
-      !isValidRating(leadershipSupport) ||
-      !isValidRating(workUtility)
-    ) {
-      res.status(400).json({ error: 'Avalie todos os 7 itens com notas de 1 a 5.' });
-      return;
-    }
-
-    const cleanComment = typeof comment === 'string' ? comment.trim().slice(0, 1500) : '';
 
     const store = getStore();
     const attempt = store.attempts.find(
       (a) => a.id === attemptId && a.candidateId === req.session!.sub && a.status === 'completed'
     );
     if (!attempt) {
-      res.status(404).json({ error: 'Tentativa concluída não encontrada para registrar a pesquisa.' });
+      res.status(404).json({ error: 'Tentativa concluída não encontrada.' });
       return;
     }
 
     const attemptIdHash = hashAttemptIdForSurvey(attempt.id);
-    if (store.surveyReceipts.some((r) => r.attemptIdHash === attemptIdHash)) {
-      res.status(409).json({ error: 'A pesquisa de satisfação desta tentativa já foi registrada.' });
+    const surveySubmitted = store.surveyReceipts.some((r) => r.attemptIdHash === attemptIdHash);
+    if (!surveySubmitted) {
+      res.status(403).json({
+        error: 'Responda à pesquisa de satisfação obrigatória antes de visualizar a nota e revisar as questões.',
+      });
       return;
     }
 
-    const submittedDate = new Date().toISOString().slice(0, 10);
+    const questionMap = new Map(store.questions.map((q) => [q.id, q]));
+    const questions = attempt.questionOrder.map((entry, idx) => {
+      const q = questionMap.get(entry.questionId);
+      const options = entry.optionOrder.map((origKey, optIdx) => ({
+        displayKey: OPTION_KEYS[optIdx],
+        text: q?.options[origKey] || 'Alternativa indisponível',
+      }));
+      const selectedKey = attempt.answers[entry.questionId] ?? null;
+      const correctOrigIdx = q ? entry.optionOrder.indexOf(q.correct) : -1;
+      const correctKey: OptionKey = correctOrigIdx >= 0 ? OPTION_KEYS[correctOrigIdx] : 'A';
+      return {
+        index: idx + 1,
+        questionId: entry.questionId,
+        text: q?.text || 'Questão indisponível',
+        options,
+        selectedKey,
+        correctKey,
+        isCorrect: Boolean(selectedKey && q && selectedKey === correctKey),
+      };
+    });
 
-    // Registro anônimo totalmente separado de nome, CPF e tentativa
-    const responseRecord: SurveyResponseRecord = {
-      id: `srv_${crypto.randomBytes(6).toString('hex')}`,
-      clarity,
-      adequacy,
-      usability,
-      timePace,
-      environment,
-      leadershipSupport,
-      workUtility,
-      comment: cleanComment,
-      submittedDate,
-    };
+    res.json({
+      attemptId: attempt.id,
+      attemptNumber: attempt.attemptNumber,
+      score: attempt.score ?? 0,
+      correctCount: attempt.correctCount ?? 0,
+      totalQuestions: attempt.totalQuestions,
+      passed: Boolean(attempt.passed),
+      passingScore: PASSING_SCORE,
+      finishedAt: attempt.finishedAt,
+      questions,
+    });
+  });
 
-    // Insere em posição aleatória para não permitir inferência por ordem de gravação
-    const insertIdx = store.surveyResponses.length > 0
-      ? crypto.randomInt(0, store.surveyResponses.length + 1)
-      : 0;
-    store.surveyResponses.splice(insertIdx, 0, responseRecord);
-    store.surveyReceipts.push({ attemptIdHash, submittedDate });
-    saveStore(store);
+  app.post('/api/candidate/survey', requireCandidate, async (req: AuthedRequest, res: Response) => {
+    try {
+      const {
+        attemptId,
+        clarity,
+        adequacy,
+        usability,
+        timePace,
+        environment,
+        leadershipSupport,
+        workUtility,
+        comment,
+      } = req.body || {};
 
-    res.status(201).json({ ok: true });
+      if (typeof attemptId !== 'string' || !isValidId(attemptId)) {
+        res.status(400).json({ error: 'Tentativa inválida.' });
+        return;
+      }
+
+      if (
+        !isValidRating(clarity) ||
+        !isValidRating(adequacy) ||
+        !isValidRating(usability) ||
+        !isValidRating(timePace) ||
+        !isValidRating(environment) ||
+        !isValidRating(leadershipSupport) ||
+        !isValidRating(workUtility)
+      ) {
+        res.status(400).json({ error: 'Avalie todos os 7 itens com notas de 1 a 5.' });
+        return;
+      }
+
+      const cleanComment = typeof comment === 'string' ? comment.trim().slice(0, 1500) : '';
+
+      const store = getStore();
+      const attempt = store.attempts.find(
+        (a) => a.id === attemptId && a.candidateId === req.session!.sub && a.status === 'completed'
+      );
+      if (!attempt) {
+        res.status(404).json({ error: 'Tentativa concluída não encontrada para registrar a pesquisa.' });
+        return;
+      }
+
+      const attemptIdHash = hashAttemptIdForSurvey(attempt.id);
+      if (store.surveyReceipts.some((r) => r.attemptIdHash === attemptIdHash)) {
+        res.status(409).json({ error: 'A pesquisa de satisfação desta tentativa já foi registrada.' });
+        return;
+      }
+
+      const submittedDate = new Date().toISOString().slice(0, 10);
+
+      // Registro anônimo totalmente separado de nome, CPF e tentativa
+      const responseRecord: SurveyResponseRecord = {
+        id: `srv_${crypto.randomBytes(6).toString('hex')}`,
+        clarity,
+        adequacy,
+        usability,
+        timePace,
+        environment,
+        leadershipSupport,
+        workUtility,
+        comment: cleanComment,
+        submittedDate,
+      };
+
+      // Insere em posição aleatória para não permitir inferência por ordem de gravação
+      const insertIdx = store.surveyResponses.length > 0
+        ? crypto.randomInt(0, store.surveyResponses.length + 1)
+        : 0;
+      store.surveyResponses.splice(insertIdx, 0, responseRecord);
+      store.surveyReceipts.push({ attemptIdHash, submittedDate });
+      saveStore(store);
+      await flushStore();
+
+      res.status(201).json({
+        ok: true,
+        result: {
+          id: attempt.id,
+          attemptNumber: attempt.attemptNumber,
+          score: attempt.score,
+          correctCount: attempt.correctCount,
+          totalQuestions: attempt.totalQuestions,
+          passed: attempt.passed,
+          finishedAt: attempt.finishedAt,
+          surveySubmitted: true,
+        },
+      });
+    } catch (err) {
+      console.error('Erro ao registrar pesquisa de satisfação:', err);
+      res.status(500).json({ error: 'Falha ao salvar a pesquisa de satisfação.' });
+    }
   });
 
   return app;

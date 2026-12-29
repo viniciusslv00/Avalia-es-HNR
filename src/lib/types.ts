@@ -4,6 +4,8 @@ export interface AdminAuthStatus {
   envConfigured: boolean;
   needsSetup: boolean;
   minPasswordLength: number;
+  googleAuthEnabled: boolean;
+  allowedGoogleDomain: string;
 }
 
 export interface AdminOverview {
@@ -21,6 +23,8 @@ export interface AdminOverview {
   surveyUnlocked: boolean;
   surveyThreshold: number;
   adminPasswordFromEnv: boolean;
+  persistenceMode: 'remote_kv' | 'local_file' | 'ephemeral_tmp';
+  adminEmail?: string | null;
 }
 
 export interface AttemptHistoryItem {
@@ -130,6 +134,28 @@ export interface CandidateState {
   activeAttempt: ActiveAttempt | null;
   pendingSurveyAttemptId: string | null;
   history: AttemptHistoryItem[];
+}
+
+export interface AttemptReviewQuestion {
+  index: number;
+  questionId: string;
+  text: string;
+  options: ExamPublicOption[];
+  selectedKey: OptionKey | null;
+  correctKey: OptionKey;
+  isCorrect: boolean;
+}
+
+export interface AttemptReviewResponse {
+  attemptId: string;
+  attemptNumber: number;
+  score: number;
+  correctCount: number;
+  totalQuestions: number;
+  passed: boolean;
+  passingScore: number;
+  finishedAt: string | null;
+  questions: AttemptReviewQuestion[];
 }
 
 export const SURVEY_CRITERIA = [

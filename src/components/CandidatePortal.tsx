@@ -1,24 +1,34 @@
 import React, { useCallback, useEffect, useState } from 'react';
 import {
   AlertCircle,
+  ArrowLeft,
   CheckCircle2,
   ChevronLeft,
   ChevronRight,
+  ClipboardList,
   Eye,
   EyeOff,
   LogOut,
+  Mail,
   ShieldCheck,
+  XCircle,
 } from 'lucide-react';
 import { formatDateTimeBr, isValidCpfClient, maskCpfInput } from '../lib/cpf';
 import {
   SURVEY_CRITERIA,
   type ActiveAttempt,
   type AttemptHistoryItem,
+  type AttemptReviewResponse,
   type CandidateState,
   type OptionKey,
 } from '../lib/types';
 
 type RatingKey = (typeof SURVEY_CRITERIA)[number]['key'];
+type ReviewFilter = 'all' | 'wrong' | 'correct';
+
+const SUPPORT_EMAIL = 'engenharia@hnrengenharia.com';
+const RETAKE_MESSAGE =
+  'Prova já realizada, para nova tentativa contate o suporte através do E-mail: engenharia@hnrengenharia.com';
 
 export function CandidatePortal() {
   const [token, setToken] = useState<string | null>(null);
@@ -43,7 +53,7 @@ export function CandidatePortal() {
   const [showFinishModal, setShowFinishModal] = useState(false);
   const [submittingExam, setSubmittingExam] = useState(false);
 
-  // Resultado recém-concluído e pesquisa anônima
+  // Resultado recém-concluído e pesquisa anônima obrigatória
   const [latestResult, setLatestResult] = useState<AttemptHistoryItem | null>(null);
   const [surveyAttemptId, setSurveyAttemptId] = useState<string | null>(null);
   const [ratings, setRatings] = useState<Partial<Record<RatingKey, number>>>({});
@@ -51,6 +61,12 @@ export function CandidatePortal() {
   const [surveySubmitting, setSurveySubmitting] = useState(false);
   const [surveyError, setSurveyError] = useState<string | null>(null);
   const [surveyDone, setSurveyDone] = useState(false);
+
+  // Revisão das questões respondidas
+  const [reviewData, setReviewData] = useState<AttemptReviewResponse | null>(null);
+  const [reviewLoading, setReviewLoading] = useState(false);
+  const [reviewError, setReviewError] = useState<string | null>(null);
+  const [reviewFilter, setReviewFilter] = useState<ReviewFilter>('all');
 
   const handleLogout = useCallback(() => {
     setToken(null);
@@ -66,6 +82,9 @@ export function CandidatePortal() {
     setPassword('');
     setLoginError(null);
     setExamError(null);
+    setReviewData(null);
+    setReviewError(null);
+    setReviewFilter('all');
   }, []);
 
   const loadState = useCallback(
@@ -78,7 +97,7 @@ export function CandidatePortal() {
         });
         if (res.status === 401) {
           handleLogout();
-          return;
+          return null;
         }
         const data: CandidateState = await res.json();
         setState(data);
@@ -86,7 +105,7 @@ export function CandidatePortal() {
           setActiveAttempt(data.activeAttempt);
           setAnswers(data.activeAttempt.answers || {});
           setSurveyAttemptId(null);
-          // Posiciona na primeira questão ainda não respondida
+          setReviewData(null);
           const firstUnanswered = data.activeAttempt.questions.findIndex(
             (q) => !(data.activeAttempt!.answers || {})[q.questionId]
           );
@@ -96,12 +115,15 @@ export function CandidatePortal() {
           setAnswers({});
           if (data.pendingSurveyAttemptId) {
             setSurveyAttemptId(data.pendingSurveyAttemptId);
+            setReviewData(null);
           } else {
             setSurveyAttemptId(null);
           }
         }
+        return data;
       } catch {
         setExamError('Erro ao carregar dados da avaliação. Recarregue a página.');
+        return null;
       } finally {
         setLoadingState(false);
       }
@@ -114,6 +136,34 @@ export function CandidatePortal() {
       loadState(token);
     }
   }, [token, loadState]);
+
+  async function handleOpenReview(attemptId: string) {
+    if (!token) return;
+    setReviewLoading(true);
+    setReviewError(null);
+    setExamError(null);
+    setReviewFilter('all');
+    try {
+      const res = await fetch(`/api/candidate/attempts/${encodeURIComponent(attemptId)}/review`, {
+        headers: { Authorization: `Bearer ${token}` },
+      });
+      if (res.status === 401) {
+        handleLogout();
+        return;
+      }
+      const data = await res.json();
+      if (!res.ok) {
+        setReviewError(data.error || 'Não foi possível carregar a revisão das questões.');
+        return;
+      }
+      setReviewData(data as AttemptReviewResponse);
+      window.scrollTo({ top: 0, behavior: 'smooth' });
+    } catch {
+      setReviewError('Erro de comunicação ao carregar a revisão. Tente novamente.');
+    } finally {
+      setReviewLoading(false);
+    }
+  }
 
   async function handleLoginSubmit(e: React.FormEvent) {
     e.preventDefault();
@@ -155,6 +205,7 @@ export function CandidatePortal() {
     setExamError(null);
     setLatestResult(null);
     setSurveyDone(false);
+    setReviewData(null);
     try {
       const res = await fetch('/api/candidate/start-exam', {
         method: 'POST',
@@ -175,6 +226,7 @@ export function CandidatePortal() {
         (q: { questionId: string }) => !(data.activeAttempt.answers || {})[q.questionId]
       );
       setCurrentIdx(firstUnanswered >= 0 ? firstUnanswered : 0);
+      window.scrollTo({ top: 0, behavior: 'smooth' });
     } catch {
       setExamError('Falha ao iniciar a prova. Tente novamente.');
     } finally {
@@ -250,6 +302,7 @@ export function CandidatePortal() {
       setLatestResult(data.result);
       setSurveyAttemptId(data.result.id);
       await loadState(token);
+      window.scrollTo({ top: 0, behavior: 'smooth' });
     } catch {
       setShowFinishModal(false);
       setExamError('Erro de comunicação ao enviar a prova. Suas respostas estão salvas; tente novamente.');
@@ -302,7 +355,11 @@ export function CandidatePortal() {
       setSurveyAttemptId(null);
       setRatings({});
       setComment('');
+      if (data.result) {
+        setLatestResult(data.result as AttemptHistoryItem);
+      }
       await loadState(token);
+      window.scrollTo({ top: 0, behavior: 'smooth' });
     } catch {
       setSurveyError('Erro de comunicação ao enviar a pesquisa.');
     } finally {
@@ -310,28 +367,30 @@ export function CandidatePortal() {
     }
   }
 
-  // Cabeçalho unificado (Top Bar Contract)
+  // Cabeçalho unificado sem link para Admin
   const header = (
     <header className="w-full bg-white border-b border-slate-200 sticky top-0 z-30">
-      <div className="max-w-5xl mx-auto px-4 sm:px-6 h-16 flex items-center justify-between gap-6">
-        <span className="text-base sm:text-lg font-bold tracking-tight text-slate-900 whitespace-nowrap shrink-0">
+      <div className="max-w-5xl mx-auto px-3.5 sm:px-6 h-14 sm:h-16 flex items-center justify-between gap-3">
+        <span className="text-sm sm:text-lg font-bold tracking-tight text-slate-900 whitespace-nowrap shrink-0 truncate">
           Avaliações - HNR Engenharia
         </span>
 
-        <nav className="hidden sm:flex items-center gap-6 text-sm font-medium text-slate-600">
-          <span className="text-slate-900 whitespace-nowrap shrink-0">
-            {activeAttempt ? `Tentativa ${activeAttempt.attemptNumber}` : 'Portal do Avaliado'}
+        <div className="flex items-center gap-3 shrink-0">
+          <span className="hidden sm:inline text-sm font-medium text-slate-600 whitespace-nowrap shrink-0">
+            {activeAttempt
+              ? `Tentativa ${activeAttempt.attemptNumber}`
+              : reviewData
+                ? `Revisão · Tentativa ${reviewData.attemptNumber}`
+                : 'Portal do Avaliado'}
           </span>
-        </nav>
 
-        <div className="flex items-center gap-2 shrink-0">
           {token ? (
             <button
               type="button"
               onClick={handleLogout}
-              className="h-9 px-3.5 text-sm font-medium text-slate-700 bg-white border border-slate-300 rounded-lg hover:bg-slate-50 inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer"
+              className="h-9 px-3 sm:px-3.5 text-xs sm:text-sm font-medium text-slate-700 bg-white border border-slate-300 rounded-lg hover:bg-slate-50 inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer"
             >
-              <LogOut className="w-4 h-4" aria-hidden="true" />
+              <LogOut className="w-4 h-4 shrink-0" aria-hidden="true" />
               Sair
             </button>
           ) : null}
@@ -347,9 +406,9 @@ export function CandidatePortal() {
     return (
       <div className="min-h-screen flex flex-col bg-[#F4F5F7]">
         {header}
-        <main className="flex-1 flex items-center justify-center px-4 sm:px-6 py-10">
-          <div className="w-full max-w-md bg-white border border-slate-200 rounded-xl p-6 sm:p-8">
-            <h1 className="text-2xl font-bold text-slate-900 tracking-tight">
+        <main className="flex-1 flex items-center justify-center px-3.5 sm:px-6 py-6 sm:py-10">
+          <div className="w-full max-w-md bg-white border border-slate-200 rounded-xl p-5 sm:p-8">
+            <h1 className="text-xl sm:text-2xl font-bold text-slate-900 tracking-tight">
               Acessar avaliação NR-13
             </h1>
             <p className="mt-2 text-sm text-slate-600">
@@ -373,7 +432,7 @@ export function CandidatePortal() {
                   onChange={(e) => setCpf(maskCpfInput(e.target.value))}
                   placeholder="000.000.000-00"
                   autoComplete="username"
-                  className="w-full h-11 px-3.5 text-sm font-mono tabular-nums text-slate-900 bg-white border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-[#0369A1]/30 focus:border-[#0369A1]"
+                  className="w-full h-11 px-3.5 text-base sm:text-sm font-mono tabular-nums text-slate-900 bg-white border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-[#0369A1]/30 focus:border-[#0369A1]"
                 />
               </div>
 
@@ -393,7 +452,7 @@ export function CandidatePortal() {
                     onChange={(e) => setPassword(e.target.value)}
                     placeholder="Digite sua senha de 8 caracteres"
                     autoComplete="current-password"
-                    className="w-full h-11 px-3.5 pr-11 text-sm font-mono text-slate-900 bg-white border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-[#0369A1]/30 focus:border-[#0369A1]"
+                    className="w-full h-11 px-3.5 pr-11 text-base sm:text-sm font-mono text-slate-900 bg-white border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-[#0369A1]/30 focus:border-[#0369A1]"
                   />
                   <button
                     type="button"
@@ -423,7 +482,7 @@ export function CandidatePortal() {
                     type="checkbox"
                     checked={lgpdAccepted}
                     onChange={(e) => setLgpdAccepted(e.target.checked)}
-                    className="mt-0.5 h-4 w-4 rounded border-slate-300 text-[#0369A1] focus:ring-[#0369A1]"
+                    className="mt-0.5 h-4 w-4 rounded border-slate-300 text-[#0369A1] focus:ring-[#0369A1] shrink-0"
                   />
                   <span>Li e estou ciente do uso dos meus dados para esta avaliação.</span>
                 </label>
@@ -435,7 +494,7 @@ export function CandidatePortal() {
                   className="p-3 rounded-lg bg-red-50 border border-red-200 text-sm text-red-800 flex items-start gap-2"
                 >
                   <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" aria-hidden="true" />
-                  <span>{loginError}</span>
+                  <span className="break-words">{loginError}</span>
                 </div>
               )}
 
@@ -464,9 +523,9 @@ export function CandidatePortal() {
     return (
       <div className="min-h-screen flex flex-col bg-[#F4F5F7]">
         {header}
-        <main className="flex-1 flex items-center justify-center p-6">
+        <main className="flex-1 flex items-center justify-center p-4 sm:p-6">
           <div className="w-full max-w-2xl space-y-4">
-            <div className="h-8 w-64 bg-slate-200 rounded animate-pulse" />
+            <div className="h-8 w-52 bg-slate-200 rounded animate-pulse" />
             <div className="h-48 w-full bg-white border border-slate-200 rounded-xl animate-pulse" />
           </div>
         </main>
@@ -475,7 +534,7 @@ export function CandidatePortal() {
   }
 
   // =========================================================
-  // TELA 2: PROVA EM ANDAMENTO (RETOMÁVEL)
+  // TELA 2: PROVA EM ANDAMENTO (RETOMÁVEL E RESPONSIVA)
   // =========================================================
   if (activeAttempt) {
     const total = activeAttempt.totalQuestions;
@@ -487,16 +546,16 @@ export function CandidatePortal() {
     return (
       <div className="min-h-screen flex flex-col bg-[#F4F5F7]">
         {header}
-        <main className="flex-1 max-w-4xl w-full mx-auto px-4 sm:px-6 py-6 sm:py-8 space-y-6">
-          {/* Progresso */}
-          <div className="bg-white border border-slate-200 rounded-xl p-4 sm:p-5 space-y-4">
-            <div className="flex flex-wrap items-center justify-between gap-2 text-sm">
+        <main className="flex-1 max-w-4xl w-full mx-auto px-3.5 sm:px-6 py-4 sm:py-8 space-y-4 sm:space-y-6">
+          {/* Progresso e navegador */}
+          <div className="bg-white border border-slate-200 rounded-xl p-4 sm:p-5 space-y-3.5 sm:space-y-4">
+            <div className="flex flex-wrap items-center justify-between gap-x-4 gap-y-1 text-sm">
               <span className="font-semibold text-slate-900">
                 Questão {currentIdx + 1} de {total}
               </span>
               <span className="text-slate-600 font-mono tabular-nums text-xs sm:text-sm">
-                {answeredCount} de {total} respondidas
-                {savingQuestionId ? ' · Salvando...' : ' · Progresso salvo'}
+                {answeredCount}/{total} respondidas
+                {savingQuestionId ? ' · Salvando...' : ' · Salvo'}
               </span>
             </div>
 
@@ -507,9 +566,9 @@ export function CandidatePortal() {
               />
             </div>
 
-            {/* Navegador de questões 1..20 */}
+            {/* Navegador responsivo: 5 colunas no celular, 10 no tablet, 20 no desktop */}
             <div
-              className="grid grid-cols-10 sm:grid-cols-20 gap-1.5"
+              className="grid grid-cols-5 sm:grid-cols-10 md:grid-cols-20 gap-1.5"
               role="navigation"
               aria-label="Navegação entre questões"
             >
@@ -523,7 +582,7 @@ export function CandidatePortal() {
                     onClick={() => setCurrentIdx(idx)}
                     aria-label={`Questão ${idx + 1}${isAnswered ? ' (respondida)' : ' (não respondida)'}`}
                     aria-current={isCurrent ? 'step' : undefined}
-                    className={`h-8 rounded-md text-xs font-mono tabular-nums font-semibold transition-colors cursor-pointer ${
+                    className={`h-10 sm:h-9 rounded-md text-xs font-mono tabular-nums font-semibold transition-colors cursor-pointer ${
                       isCurrent
                         ? 'bg-[#0369A1] text-white ring-2 ring-[#0369A1]/30'
                         : isAnswered
@@ -541,22 +600,23 @@ export function CandidatePortal() {
           {examError && (
             <div
               role="alert"
-              className="p-3.5 rounded-lg bg-red-50 border border-red-200 text-sm text-red-800"
+              className="p-3.5 rounded-lg bg-red-50 border border-red-200 text-sm text-red-800 flex items-start gap-2"
             >
-              {examError}
+              <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" aria-hidden="true" />
+              <span className="break-words">{examError}</span>
             </div>
           )}
 
           {/* Card da questão */}
-          <div className="bg-white border border-slate-200 rounded-xl p-6 sm:p-8">
-            <h2 className="text-lg sm:text-xl font-semibold text-slate-900 leading-relaxed">
+          <div className="bg-white border border-slate-200 rounded-xl p-4 sm:p-8">
+            <h2 className="text-base sm:text-xl font-semibold text-slate-900 leading-relaxed break-words">
               <span className="font-mono text-[#0369A1] mr-2">
                 {String(currentIdx + 1).padStart(2, '0')}.
               </span>
               {currentQuestion.text}
             </h2>
 
-            <div className="mt-6 space-y-3" role="radiogroup" aria-label="Alternativas">
+            <div className="mt-5 sm:mt-6 space-y-2.5 sm:space-y-3" role="radiogroup" aria-label="Alternativas">
               {currentQuestion.options.map((opt) => {
                 const isSelected = selectedOpt === opt.displayKey;
                 return (
@@ -566,7 +626,7 @@ export function CandidatePortal() {
                     role="radio"
                     aria-checked={isSelected}
                     onClick={() => handleSelectAnswer(currentQuestion.questionId, opt.displayKey)}
-                    className={`w-full text-left p-4 rounded-lg border transition-colors flex items-start gap-3.5 cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#0369A1] ${
+                    className={`w-full min-h-[48px] text-left p-3.5 sm:p-4 rounded-lg border transition-colors flex items-start gap-3 sm:gap-3.5 cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#0369A1] ${
                       isSelected
                         ? 'border-[#0369A1] bg-sky-50/70 text-slate-900'
                         : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-50 hover:border-slate-300'
@@ -581,31 +641,33 @@ export function CandidatePortal() {
                     >
                       {opt.displayKey}
                     </span>
-                    <span className="text-sm sm:text-base leading-snug pt-0.5">{opt.text}</span>
+                    <span className="text-sm sm:text-base leading-snug pt-0.5 break-words min-w-0">
+                      {opt.text}
+                    </span>
                   </button>
                 );
               })}
             </div>
 
-            <div className="mt-8 pt-6 border-t border-slate-200 flex flex-wrap items-center justify-between gap-3">
-              <div className="flex items-center gap-2">
+            <div className="mt-6 sm:mt-8 pt-5 sm:pt-6 border-t border-slate-200 flex flex-col-reverse sm:flex-row sm:items-center justify-between gap-3">
+              <div className="grid grid-cols-2 sm:flex sm:items-center gap-2">
                 <button
                   type="button"
                   disabled={currentIdx === 0}
                   onClick={() => setCurrentIdx((i) => Math.max(0, i - 1))}
-                  className="h-10 px-4 text-sm font-medium text-slate-700 bg-white border border-slate-300 rounded-lg hover:bg-slate-50 disabled:opacity-40 inline-flex items-center gap-1.5 cursor-pointer"
+                  className="min-h-[44px] sm:h-10 px-4 text-sm font-medium text-slate-700 bg-white border border-slate-300 rounded-lg hover:bg-slate-50 disabled:opacity-40 inline-flex items-center justify-center gap-1.5 cursor-pointer"
                 >
-                  <ChevronLeft className="w-4 h-4" />
+                  <ChevronLeft className="w-4 h-4 shrink-0" aria-hidden="true" />
                   Anterior
                 </button>
                 <button
                   type="button"
                   disabled={currentIdx === total - 1}
                   onClick={() => setCurrentIdx((i) => Math.min(total - 1, i + 1))}
-                  className="h-10 px-4 text-sm font-medium text-slate-700 bg-white border border-slate-300 rounded-lg hover:bg-slate-50 disabled:opacity-40 inline-flex items-center gap-1.5 cursor-pointer"
+                  className="min-h-[44px] sm:h-10 px-4 text-sm font-medium text-slate-700 bg-white border border-slate-300 rounded-lg hover:bg-slate-50 disabled:opacity-40 inline-flex items-center justify-center gap-1.5 cursor-pointer"
                 >
                   Próxima
-                  <ChevronRight className="w-4 h-4" />
+                  <ChevronRight className="w-4 h-4 shrink-0" aria-hidden="true" />
                 </button>
               </div>
 
@@ -618,7 +680,7 @@ export function CandidatePortal() {
                     ? 'Enviar avaliação para correção'
                     : `Responda todas as questões (faltam ${total - answeredCount})`
                 }
-                className="h-10 px-5 text-sm font-semibold text-white bg-[#0369A1] rounded-lg hover:bg-[#075985] disabled:bg-slate-300 disabled:text-slate-600 disabled:cursor-not-allowed whitespace-nowrap shrink-0 cursor-pointer"
+                className="w-full sm:w-auto min-h-[44px] sm:h-10 px-5 text-sm font-semibold text-white bg-[#0369A1] rounded-lg hover:bg-[#075985] disabled:bg-slate-300 disabled:text-slate-600 disabled:cursor-not-allowed whitespace-nowrap shrink-0 cursor-pointer"
               >
                 {allAnswered
                   ? 'Finalizar e enviar'
@@ -627,7 +689,7 @@ export function CandidatePortal() {
             </div>
           </div>
 
-          <p className="text-xs text-slate-500 text-center">
+          <p className="text-xs text-slate-500 text-center px-2">
             Suas respostas são salvas automaticamente no servidor. Se a página for fechada ou
             recarregada, você retomará exatamente esta mesma prova.
           </p>
@@ -640,7 +702,7 @@ export function CandidatePortal() {
             aria-modal="true"
             aria-labelledby="finish-exam-title"
           >
-            <div className="bg-white border border-slate-200 rounded-xl max-w-md w-full p-6">
+            <div className="bg-white border border-slate-200 rounded-xl max-w-md w-full p-5 sm:p-6">
               <h3 id="finish-exam-title" className="text-lg font-bold text-slate-900">
                 Confirmar envio da prova?
               </h3>
@@ -648,12 +710,12 @@ export function CandidatePortal() {
                 Todas as <strong>{total} questões</strong> foram respondidas. Após confirmar o envio,
                 esta tentativa será encerrada e corrigida no servidor, sem possibilidade de alteração.
               </p>
-              <div className="mt-6 flex items-center justify-end gap-2">
+              <div className="mt-6 flex flex-col-reverse sm:flex-row sm:items-center justify-end gap-2">
                 <button
                   type="button"
                   disabled={submittingExam}
                   onClick={() => setShowFinishModal(false)}
-                  className="h-10 px-4 text-sm font-medium text-slate-700 bg-white border border-slate-300 rounded-lg hover:bg-slate-50 cursor-pointer"
+                  className="w-full sm:w-auto min-h-[44px] sm:h-10 px-4 text-sm font-medium text-slate-700 bg-white border border-slate-300 rounded-lg hover:bg-slate-50 cursor-pointer"
                 >
                   Revisar respostas
                 </button>
@@ -661,7 +723,7 @@ export function CandidatePortal() {
                   type="button"
                   disabled={submittingExam}
                   onClick={handleConfirmFinishExam}
-                  className="h-10 px-4 text-sm font-semibold text-white bg-[#0369A1] rounded-lg hover:bg-[#075985] disabled:opacity-60 cursor-pointer"
+                  className="w-full sm:w-auto min-h-[44px] sm:h-10 px-4 text-sm font-semibold text-white bg-[#0369A1] rounded-lg hover:bg-[#075985] disabled:opacity-60 cursor-pointer"
                 >
                   {submittingExam ? 'Enviando...' : 'Confirmar e finalizar'}
                 </button>
@@ -674,57 +736,70 @@ export function CandidatePortal() {
   }
 
   // =========================================================
-  // TELA 3: QUESTIONÁRIO DE SATISFAÇÃO ANÔNIMO
+  // TELA 3: QUESTIONÁRIO DE SATISFAÇÃO ANÔNIMO OBRIGATÓRIO
   // =========================================================
   if (surveyAttemptId) {
     return (
       <div className="min-h-screen flex flex-col bg-[#F4F5F7]">
         {header}
-        <main className="flex-1 max-w-3xl w-full mx-auto px-4 sm:px-6 py-8 space-y-6">
-          <div className="bg-white border border-slate-200 rounded-xl p-6 sm:p-8">
-            <h1 className="text-2xl font-bold text-slate-900 tracking-tight">
+        <main className="flex-1 max-w-3xl w-full mx-auto px-3.5 sm:px-6 py-5 sm:py-8 space-y-6">
+          <div className="bg-white border border-slate-200 rounded-xl p-5 sm:p-8">
+            <h1 className="text-xl sm:text-2xl font-bold text-slate-900 tracking-tight">
               Pesquisa de satisfação obrigatória
             </h1>
             <p className="mt-2 text-sm text-slate-600 leading-relaxed">
-              Sua prova foi registrada com sucesso. Para concluir o processo, responda à pesquisa
-              abaixo. Ela é <strong>totalmente anônima</strong>, separada do seu nome e CPF, e{' '}
-              <strong>não interfere na sua avaliação</strong>. O resultado da prova será divulgado
-              pelo responsável.
+              Sua prova foi registrada com sucesso. Responda à pesquisa abaixo para liberar sua{' '}
+              <strong>nota e a revisão das questões</strong>. A pesquisa é{' '}
+              <strong>totalmente anônima</strong>, separada do seu nome e CPF, e{' '}
+              <strong>não interfere na sua nota</strong>.
             </p>
 
-            <form onSubmit={handleSubmitSurvey} className="mt-8 space-y-7">
+            <form onSubmit={handleSubmitSurvey} className="mt-6 sm:mt-8 space-y-6 sm:space-y-7">
               {SURVEY_CRITERIA.map((criterion, idx) => {
                 const selected = ratings[criterion.key];
                 return (
-                  <div key={criterion.key} className="space-y-3 pb-6 border-b border-slate-100 last:border-b-0">
+                  <div
+                    key={criterion.key}
+                    className="space-y-3 pb-5 sm:pb-6 border-b border-slate-100 last:border-b-0"
+                  >
                     <div>
                       <p className="text-sm font-semibold text-slate-900">
                         {idx + 1}. {criterion.label}
                       </p>
                       <p className="text-xs text-slate-500 mt-0.5">{criterion.description}</p>
                     </div>
-                    <div className="flex items-center gap-2 sm:gap-3" role="radiogroup" aria-label={criterion.label}>
-                      {[1, 2, 3, 4, 5].map((score) => (
-                        <button
-                          key={score}
-                          type="button"
-                          role="radio"
-                          aria-checked={selected === score}
-                          onClick={() =>
-                            setRatings((prev) => ({ ...prev, [criterion.key]: score }))
-                          }
-                          className={`w-12 h-11 rounded-lg text-sm font-mono font-bold transition-colors cursor-pointer ${
-                            selected === score
-                              ? 'bg-[#0369A1] text-white'
-                              : 'bg-slate-50 border border-slate-200 text-slate-700 hover:bg-slate-100'
-                          }`}
-                        >
-                          {score}
-                        </button>
-                      ))}
-                      <span className="hidden sm:inline text-xs text-slate-500 ml-2">
-                        1 = Muito insatisfeito · 5 = Muito satisfeito
-                      </span>
+                    <div className="space-y-1.5">
+                      <div
+                        className="flex items-center gap-2 sm:gap-3"
+                        role="radiogroup"
+                        aria-label={criterion.label}
+                      >
+                        {[1, 2, 3, 4, 5].map((score) => (
+                          <button
+                            key={score}
+                            type="button"
+                            role="radio"
+                            aria-checked={selected === score}
+                            onClick={() =>
+                              setRatings((prev) => ({ ...prev, [criterion.key]: score }))
+                            }
+                            className={`flex-1 min-w-[44px] max-w-[56px] h-12 sm:h-11 rounded-lg text-sm font-mono font-bold transition-colors cursor-pointer ${
+                              selected === score
+                                ? 'bg-[#0369A1] text-white'
+                                : 'bg-slate-50 border border-slate-200 text-slate-700 hover:bg-slate-100'
+                            }`}
+                          >
+                            {score}
+                          </button>
+                        ))}
+                        <span className="hidden sm:inline text-xs text-slate-500 ml-2">
+                          1 = Muito insatisfeito · 5 = Muito satisfeito
+                        </span>
+                      </div>
+                      <div className="flex justify-between text-[11px] text-slate-500 sm:hidden max-w-[312px]">
+                        <span>Muito insatisfeito</span>
+                        <span>Muito satisfeito</span>
+                      </div>
                     </div>
                   </div>
                 );
@@ -747,26 +822,27 @@ export function CandidatePortal() {
                   value={comment}
                   onChange={(e) => setComment(e.target.value)}
                   placeholder="Compartilhe sugestões de melhoria sobre o treinamento ou a avaliação..."
-                  className="w-full p-3.5 text-sm text-slate-900 bg-white border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-[#0369A1]/30 focus:border-[#0369A1]"
+                  className="w-full p-3.5 text-base sm:text-sm text-slate-900 bg-white border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-[#0369A1]/30 focus:border-[#0369A1]"
                 />
               </div>
 
               {surveyError && (
                 <div
                   role="alert"
-                  className="p-3 rounded-lg bg-red-50 border border-red-200 text-sm text-red-800"
+                  className="p-3 rounded-lg bg-red-50 border border-red-200 text-sm text-red-800 flex items-start gap-2"
                 >
-                  {surveyError}
+                  <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" aria-hidden="true" />
+                  <span>{surveyError}</span>
                 </div>
               )}
 
-              <div className="flex items-center justify-end gap-3 pt-2">
+              <div className="flex items-center justify-end pt-2">
                 <button
                   type="submit"
                   disabled={surveySubmitting}
-                  className="h-11 px-6 text-sm font-semibold text-white bg-[#0369A1] rounded-lg hover:bg-[#075985] disabled:opacity-60 cursor-pointer"
+                  className="w-full sm:w-auto min-h-[46px] sm:h-11 px-6 text-sm font-semibold text-white bg-[#0369A1] rounded-lg hover:bg-[#075985] disabled:opacity-60 cursor-pointer"
                 >
-                  {surveySubmitting ? 'Enviando...' : 'Concluir e enviar pesquisa'}
+                  {surveySubmitting ? 'Enviando...' : 'Enviar pesquisa e ver nota'}
                 </button>
               </div>
             </form>
@@ -777,74 +853,349 @@ export function CandidatePortal() {
   }
 
   // =========================================================
-  // TELA 4: PAINEL INICIAL / INSTRUÇÕES / RESULTADO / HISTÓRICO
+  // TELA 4: REVISÃO DAS QUESTÕES RESPONDIDAS
   // =========================================================
-  const pendingSurveyAttempt = state?.history.find((h) => !h.surveySubmitted && h.id);
+  if (reviewData) {
+    const wrongCount = reviewData.questions.filter((q) => !q.isCorrect).length;
+    const filteredQuestions = reviewData.questions.filter((q) => {
+      if (reviewFilter === 'wrong') return !q.isCorrect;
+      if (reviewFilter === 'correct') return q.isCorrect;
+      return true;
+    });
+
+    return (
+      <div className="min-h-screen flex flex-col bg-[#F4F5F7]">
+        {header}
+        <main className="flex-1 max-w-4xl w-full mx-auto px-3.5 sm:px-6 py-4 sm:py-8 space-y-4 sm:space-y-6">
+          <div className="bg-white border border-slate-200 rounded-xl p-4 sm:p-6 space-y-4">
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+              <div>
+                <h1 className="text-xl sm:text-2xl font-bold text-slate-900 tracking-tight">
+                  Revisão da Tentativa #{reviewData.attemptNumber}
+                </h1>
+                <p className="text-xs sm:text-sm text-slate-500 mt-0.5 font-mono tabular-nums">
+                  {reviewData.finishedAt ? `Concluída em ${formatDateTimeBr(reviewData.finishedAt)}` : ''}
+                </p>
+              </div>
+
+              <button
+                type="button"
+                onClick={() => setReviewData(null)}
+                className="w-full sm:w-auto min-h-[44px] sm:h-10 px-4 text-sm font-medium text-slate-700 bg-white border border-slate-300 rounded-lg hover:bg-slate-50 inline-flex items-center justify-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer"
+              >
+                <ArrowLeft className="w-4 h-4 shrink-0" aria-hidden="true" />
+                Voltar ao resumo
+              </button>
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 pt-1">
+              <div className="rounded-lg border border-slate-200 bg-slate-50 p-3.5">
+                <p className="text-xs font-medium text-slate-500">Nota final</p>
+                <p
+                  className={`mt-1 text-2xl font-bold font-mono tabular-nums ${
+                    reviewData.passed ? 'text-emerald-700' : 'text-red-700'
+                  }`}
+                >
+                  {reviewData.score.toFixed(1).replace('.', ',')}%
+                </p>
+              </div>
+              <div className="rounded-lg border border-slate-200 bg-slate-50 p-3.5">
+                <p className="text-xs font-medium text-slate-500">Acertos</p>
+                <p className="mt-1 text-2xl font-bold font-mono tabular-nums text-slate-900">
+                  {reviewData.correctCount} / {reviewData.totalQuestions}
+                </p>
+              </div>
+              <div className="rounded-lg border border-slate-200 bg-slate-50 p-3.5">
+                <p className="text-xs font-medium text-slate-500">Situação (corte {reviewData.passingScore}%)</p>
+                <p
+                  className={`mt-1.5 text-base font-bold inline-flex items-center gap-1.5 ${
+                    reviewData.passed ? 'text-emerald-700' : 'text-red-700'
+                  }`}
+                >
+                  {reviewData.passed ? (
+                    <>
+                      <CheckCircle2 className="w-5 h-5 shrink-0" aria-hidden="true" />
+                      Aprovado
+                    </>
+                  ) : (
+                    <>
+                      <XCircle className="w-5 h-5 shrink-0" aria-hidden="true" />
+                      Reprovado
+                    </>
+                  )}
+                </p>
+              </div>
+            </div>
+
+            {/* Filtro de questões */}
+            <div
+              className="flex items-center p-1 bg-slate-100 rounded-lg overflow-x-auto"
+              role="group"
+              aria-label="Filtrar questões revisadas"
+            >
+              {(
+                [
+                  { id: 'all', label: `Todas (${reviewData.totalQuestions})` },
+                  { id: 'wrong', label: `Erros (${wrongCount})` },
+                  { id: 'correct', label: `Acertos (${reviewData.correctCount})` },
+                ] as const
+              ).map((tab) => (
+                <button
+                  key={tab.id}
+                  type="button"
+                  onClick={() => setReviewFilter(tab.id)}
+                  className={`flex-1 sm:flex-none px-3.5 py-2 sm:py-1.5 text-xs font-semibold rounded-md transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                    reviewFilter === tab.id
+                      ? 'bg-white text-slate-900 shadow-sm'
+                      : 'text-slate-600 hover:text-slate-900'
+                  }`}
+                >
+                  {tab.label}
+                </button>
+              ))}
+            </div>
+          </div>
+
+          {filteredQuestions.length === 0 ? (
+            <div className="bg-white border border-slate-200 rounded-xl p-8 text-center text-sm text-slate-600">
+              Nenhuma questão encontrada neste filtro.
+            </div>
+          ) : (
+            <div className="space-y-4">
+              {filteredQuestions.map((q) => (
+                <article
+                  key={q.questionId}
+                  className="bg-white border border-slate-200 rounded-xl p-4 sm:p-6 space-y-4"
+                >
+                  <div className="flex flex-wrap items-start justify-between gap-2">
+                    <h2 className="text-sm sm:text-base font-semibold text-slate-900 leading-relaxed break-words flex-1 min-w-0">
+                      <span className="font-mono text-[#0369A1] mr-2">
+                        {String(q.index).padStart(2, '0')}.
+                      </span>
+                      {q.text}
+                    </h2>
+                    <span
+                      className={`inline-flex items-center gap-1 text-xs font-bold shrink-0 ${
+                        q.isCorrect ? 'text-emerald-700' : 'text-red-700'
+                      }`}
+                    >
+                      {q.isCorrect ? (
+                        <>
+                          <CheckCircle2 className="w-4 h-4 shrink-0" aria-hidden="true" />
+                          Acertou
+                        </>
+                      ) : (
+                        <>
+                          <XCircle className="w-4 h-4 shrink-0" aria-hidden="true" />
+                          Errou
+                        </>
+                      )}
+                    </span>
+                  </div>
+
+                  <div className="space-y-2">
+                    {q.options.map((opt) => {
+                      const isSelected = q.selectedKey === opt.displayKey;
+                      const isCorrectOpt = q.correctKey === opt.displayKey;
+
+                      let containerClass = 'border-slate-200 bg-white text-slate-700';
+                      let badgeClass = 'bg-slate-100 text-slate-700';
+                      if (isCorrectOpt) {
+                        containerClass = 'border-emerald-300 bg-emerald-50/70 text-emerald-950';
+                        badgeClass = 'bg-emerald-700 text-white';
+                      } else if (isSelected && !q.isCorrect) {
+                        containerClass = 'border-red-300 bg-red-50/70 text-red-950';
+                        badgeClass = 'bg-red-700 text-white';
+                      }
+
+                      return (
+                        <div
+                          key={opt.displayKey}
+                          className={`p-3 sm:p-3.5 rounded-lg border flex flex-col sm:flex-row sm:items-start justify-between gap-2 ${containerClass}`}
+                        >
+                          <div className="flex items-start gap-2.5 sm:gap-3 min-w-0">
+                            <span
+                              className={`w-6 h-6 sm:w-7 sm:h-7 rounded-md shrink-0 flex items-center justify-center text-xs font-mono font-bold ${badgeClass}`}
+                            >
+                              {opt.displayKey}
+                            </span>
+                            <span className="text-sm leading-snug pt-0.5 break-words min-w-0">
+                              {opt.text}
+                            </span>
+                          </div>
+
+                          <div className="flex flex-wrap items-center gap-1.5 sm:shrink-0 pl-8 sm:pl-2">
+                            {isSelected && (
+                              <span
+                                className={`text-[11px] font-semibold whitespace-nowrap ${
+                                  q.isCorrect ? 'text-emerald-800' : 'text-red-800'
+                                }`}
+                              >
+                                Sua resposta
+                              </span>
+                            )}
+                            {isSelected && !q.isCorrect && (
+                              <span className="text-[11px] text-slate-400">·</span>
+                            )}
+                            {isCorrectOpt && !q.isCorrect && (
+                              <span className="text-[11px] font-semibold text-emerald-800 whitespace-nowrap">
+                                Alternativa correta
+                              </span>
+                            )}
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                </article>
+              ))}
+            </div>
+          )}
+
+          <div className="flex justify-center pt-2 pb-4">
+            <button
+              type="button"
+              onClick={() => {
+                setReviewData(null);
+                window.scrollTo({ top: 0, behavior: 'smooth' });
+              }}
+              className="w-full sm:w-auto min-h-[44px] sm:h-10 px-5 text-sm font-medium text-slate-700 bg-white border border-slate-300 rounded-lg hover:bg-slate-50 inline-flex items-center justify-center gap-1.5 cursor-pointer"
+            >
+              <ArrowLeft className="w-4 h-4 shrink-0" aria-hidden="true" />
+              Voltar ao resumo
+            </button>
+          </div>
+        </main>
+      </div>
+    );
+  }
+
+  // =========================================================
+  // TELA 5: PAINEL INICIAL / INSTRUÇÕES / RESULTADO / HISTÓRICO
+  // =========================================================
+  const latestCompletedWithScore =
+    latestResult && typeof latestResult.score === 'number'
+      ? latestResult
+      : state?.history.find((h) => h.surveySubmitted && typeof h.score === 'number') || null;
 
   return (
     <div className="min-h-screen flex flex-col bg-[#F4F5F7]">
       {header}
-      <main className="flex-1 max-w-4xl w-full mx-auto px-4 sm:px-6 py-8 space-y-6">
+      <main className="flex-1 max-w-4xl w-full mx-auto px-3.5 sm:px-6 py-5 sm:py-8 space-y-5 sm:space-y-6">
         {/* Identificação compacta */}
         {state && (
-          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
-            <div>
-              <h1 className="text-2xl font-bold text-slate-900 tracking-tight">
-                Olá, {state.profile.fullName}
-              </h1>
-              <p className="text-sm text-slate-500 mt-0.5 font-mono tabular-nums">
-                CPF {state.profile.cpfObscured} · Tentativas usadas: {state.attemptsUsed} /{' '}
-                {state.allowedAttempts}
-              </p>
-            </div>
+          <div>
+            <h1 className="text-xl sm:text-2xl font-bold text-slate-900 tracking-tight break-words">
+              Olá, {state.profile.fullName}
+            </h1>
+            <p className="text-xs sm:text-sm text-slate-500 mt-0.5 font-mono tabular-nums">
+              CPF {state.profile.cpfObscured} · Tentativas: {state.attemptsUsed} /{' '}
+              {state.allowedAttempts}
+            </p>
           </div>
         )}
 
-        {examError && (
+        {(examError || reviewError) && (
           <div
             role="alert"
-            className="p-3.5 rounded-lg bg-red-50 border border-red-200 text-sm text-red-800"
+            className="p-3.5 rounded-lg bg-red-50 border border-red-200 text-sm text-red-800 flex items-start gap-2"
           >
-            {examError}
+            <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" aria-hidden="true" />
+            <span className="break-words">{examError || reviewError}</span>
           </div>
         )}
 
-        {surveyDone && (
+        {/* Card de resultado final após concluir a pesquisa obrigatória */}
+        {surveyDone && latestCompletedWithScore && (
           <div
             role="status"
-            className="p-5 rounded-xl bg-emerald-50 border border-emerald-200 text-sm text-emerald-900 flex items-start gap-3"
+            className={`p-5 sm:p-6 rounded-xl border space-y-4 ${
+              latestCompletedWithScore.passed
+                ? 'bg-emerald-50 border-emerald-200 text-emerald-950'
+                : 'bg-red-50 border-red-200 text-red-950'
+            }`}
           >
-            <CheckCircle2 className="w-5 h-5 text-emerald-700 shrink-0 mt-0.5" aria-hidden="true" />
-            <div>
-              <p className="font-semibold">Avaliação e pesquisa enviadas com sucesso.</p>
-              <p className="mt-0.5 text-emerald-800">
-                O resultado da sua prova fica disponível exclusivamente com o responsável pelo
-                treinamento.
-              </p>
+            <div className="flex items-start gap-3">
+              {latestCompletedWithScore.passed ? (
+                <CheckCircle2 className="w-6 h-6 text-emerald-700 shrink-0 mt-0.5" aria-hidden="true" />
+              ) : (
+                <XCircle className="w-6 h-6 text-red-700 shrink-0 mt-0.5" aria-hidden="true" />
+              )}
+              <div className="min-w-0">
+                <p className="text-base sm:text-lg font-bold">
+                  {latestCompletedWithScore.passed
+                    ? 'Avaliação concluída — Aprovado'
+                    : 'Avaliação concluída — Reprovado'}
+                </p>
+                <p className="text-sm mt-0.5 opacity-90">
+                  Obrigado por responder à pesquisa de satisfação anônima.
+                </p>
+              </div>
             </div>
+
+            <div className="grid grid-cols-2 sm:grid-cols-3 gap-3 bg-white/80 border border-black/10 rounded-lg p-4">
+              <div>
+                <p className="text-xs text-slate-600">Nota final</p>
+                <p
+                  className={`text-2xl font-bold font-mono tabular-nums ${
+                    latestCompletedWithScore.passed ? 'text-emerald-700' : 'text-red-700'
+                  }`}
+                >
+                  {latestCompletedWithScore.score!.toFixed(1).replace('.', ',')}%
+                </p>
+              </div>
+              <div>
+                <p className="text-xs text-slate-600">Acertos</p>
+                <p className="text-2xl font-bold font-mono tabular-nums text-slate-900">
+                  {latestCompletedWithScore.correctCount}/{latestCompletedWithScore.totalQuestions}
+                </p>
+              </div>
+              <div className="col-span-2 sm:col-span-1">
+                <p className="text-xs text-slate-600">Critério de aprovação</p>
+                <p className="text-base sm:text-lg font-bold font-mono tabular-nums text-slate-800 mt-1">
+                  {state?.examConfig.passingScore ?? 70}%
+                </p>
+              </div>
+            </div>
+
+            {latestCompletedWithScore.id && (
+              <div>
+                <button
+                  type="button"
+                  disabled={reviewLoading}
+                  onClick={() => handleOpenReview(latestCompletedWithScore.id!)}
+                  className="w-full sm:w-auto min-h-[44px] sm:h-10 px-5 text-sm font-semibold text-white bg-[#0369A1] rounded-lg hover:bg-[#075985] disabled:opacity-60 inline-flex items-center justify-center gap-2 cursor-pointer"
+                >
+                  <ClipboardList className="w-4 h-4 shrink-0" aria-hidden="true" />
+                  {reviewLoading ? 'Carregando revisão...' : 'Revisar questões respondidas'}
+                </button>
+              </div>
+            )}
           </div>
         )}
 
         {/* Instruções e início da prova */}
         {state && state.attemptsRemaining > 0 && (
-          <div className="bg-white border border-slate-200 rounded-xl p-6 sm:p-8 space-y-5">
+          <div className="bg-white border border-slate-200 rounded-xl p-5 sm:p-8 space-y-5">
             <div>
-              <h2 className="text-xl font-bold text-slate-900">Instruções antes de iniciar</h2>
+              <h2 className="text-lg sm:text-xl font-bold text-slate-900">
+                Instruções antes de iniciar
+              </h2>
               <p className="text-sm text-slate-600 mt-1">
                 Leia com atenção antes de começar a sua avaliação técnica NR-13.
               </p>
             </div>
 
             <div className="p-4 rounded-lg bg-amber-50 border border-amber-200 text-sm text-amber-900">
-              <strong>Atenção:</strong> cada usuário tem direito a <strong>uma única tentativa</strong>.
-              A tentativa é contabilizada no momento em que você clica em iniciar. Novas tentativas
-              só podem ser liberadas pelo administrador.
+              <strong>Atenção:</strong> cada usuário tem direito a{' '}
+              <strong>uma única tentativa</strong>. A tentativa é contabilizada no momento em que
+              você clica em iniciar. Novas tentativas só podem ser liberadas pelo administrador.
             </div>
 
             <ul className="space-y-2.5 text-sm text-slate-700 list-disc list-inside leading-relaxed">
               <li>
-                A avaliação contém <strong>{state.examConfig.questionCount} questões</strong> sorteadas
-                do banco oficial, com ordem das questões e das alternativas embaralhadas.
+                A avaliação contém <strong>{state.examConfig.questionCount} questões</strong>{' '}
+                sorteadas do banco oficial, com ordem das questões e das alternativas embaralhadas.
               </li>
               <li>
                 Se a página for fechada ou recarregada, você retomará a <strong>mesma prova</strong>{' '}
@@ -855,17 +1206,19 @@ export function CandidatePortal() {
                 estiverem respondidas, com confirmação antes da finalização.
               </li>
               <li>
-                Ao finalizar a prova, será exibida a <strong>pesquisa de satisfação anônima obrigatória</strong>.
-                O resultado da avaliação fica disponível apenas com o administrador.
+                Ao finalizar a prova, será exibida a{' '}
+                <strong>pesquisa de satisfação anônima obrigatória</strong>. Logo após enviá-la,
+                você verá sua nota (aprovação: {state.examConfig.passingScore}%) e poderá revisar as
+                questões respondidas.
               </li>
             </ul>
 
-            <div className="pt-2">
+            <div className="pt-1">
               <button
                 type="button"
                 disabled={startingExam || !state.examConfig.canStartExam}
                 onClick={handleStartExam}
-                className="h-11 px-6 text-sm font-semibold text-white bg-[#0369A1] rounded-lg hover:bg-[#075985] disabled:opacity-50 disabled:cursor-not-allowed cursor-pointer"
+                className="w-full sm:w-auto min-h-[46px] sm:h-11 px-6 text-sm font-semibold text-white bg-[#0369A1] rounded-lg hover:bg-[#075985] disabled:opacity-50 disabled:cursor-not-allowed cursor-pointer"
               >
                 {startingExam
                   ? 'Preparando prova...'
@@ -879,30 +1232,93 @@ export function CandidatePortal() {
 
         {/* Sem tentativas restantes */}
         {state && state.attemptsRemaining === 0 && !surveyDone && (
-          <div className="bg-white border border-slate-200 rounded-xl p-6 sm:p-8 space-y-4">
-            <h2 className="text-xl font-bold text-slate-900">Avaliação concluída</h2>
-            <p className="text-sm text-slate-600 leading-relaxed">
-              Você já concluiu sua tentativa disponível. O resultado será informado pelo responsável.
-              Caso necessite realizar uma nova avaliação, solicite a liberação diretamente ao
-              administrador.
-            </p>
+          <div className="bg-white border border-slate-200 rounded-xl p-5 sm:p-8 space-y-4">
+            <h2 className="text-lg sm:text-xl font-bold text-slate-900">Avaliação já realizada</h2>
+            <p className="text-sm text-slate-700 leading-relaxed">{RETAKE_MESSAGE}</p>
+            <a
+              href={`mailto:${SUPPORT_EMAIL}`}
+              className="inline-flex items-center gap-2 text-sm font-semibold text-[#0369A1] hover:underline break-all"
+            >
+              <Mail className="w-4 h-4 shrink-0" aria-hidden="true" />
+              {SUPPORT_EMAIL}
+            </a>
           </div>
         )}
 
-        {/* Histórico de tentativas concluídas (sem exibir nota ao avaliado) */}
+        {/* Histórico de tentativas concluídas */}
         {state && state.history.length > 0 && (
           <div className="bg-white border border-slate-200 rounded-xl overflow-hidden">
-            <div className="px-6 py-4 border-b border-slate-200">
+            <div className="px-4 sm:px-6 py-4 border-b border-slate-200">
               <h3 className="text-base font-semibold text-slate-900">Histórico de tentativas</h3>
             </div>
-            <div className="overflow-x-auto">
+
+            {/* Cards mobile */}
+            <div className="sm:hidden divide-y divide-slate-100">
+              {state.history.map((att) => (
+                <div key={att.attemptNumber} className="p-4 space-y-3">
+                  <div className="flex items-start justify-between gap-2">
+                    <div>
+                      <p className="text-sm font-bold text-slate-900 font-mono tabular-nums">
+                        Tentativa #{att.attemptNumber}
+                      </p>
+                      <p className="text-xs text-slate-500 font-mono tabular-nums mt-0.5">
+                        {formatDateTimeBr(att.finishedAt)}
+                      </p>
+                    </div>
+                    {att.surveySubmitted && typeof att.score === 'number' ? (
+                      <div className="text-right">
+                        <p
+                          className={`text-base font-bold font-mono tabular-nums ${
+                            att.passed ? 'text-emerald-700' : 'text-red-700'
+                          }`}
+                        >
+                          {att.score.toFixed(1).replace('.', ',')}%
+                        </p>
+                        <p
+                          className={`text-xs font-semibold inline-flex items-center gap-1 ${
+                            att.passed ? 'text-emerald-700' : 'text-red-700'
+                          }`}
+                        >
+                          {att.passed ? (
+                            <CheckCircle2 className="w-3.5 h-3.5" aria-hidden="true" />
+                          ) : (
+                            <XCircle className="w-3.5 h-3.5" aria-hidden="true" />
+                          )}
+                          {att.passed ? 'Aprovado' : 'Reprovado'} ({att.correctCount}/{att.totalQuestions})
+                        </p>
+                      </div>
+                    ) : (
+                      <span className="text-xs font-semibold text-amber-700">
+                        Pesquisa pendente
+                      </span>
+                    )}
+                  </div>
+
+                  {att.surveySubmitted && att.id && (
+                    <button
+                      type="button"
+                      disabled={reviewLoading}
+                      onClick={() => handleOpenReview(att.id!)}
+                      className="w-full min-h-[42px] px-3.5 text-sm font-medium text-[#0369A1] bg-sky-50 border border-sky-200 rounded-lg hover:bg-sky-100 inline-flex items-center justify-center gap-2 cursor-pointer"
+                    >
+                      <ClipboardList className="w-4 h-4 shrink-0" aria-hidden="true" />
+                      Revisar questões
+                    </button>
+                  )}
+                </div>
+              ))}
+            </div>
+
+            {/* Tabela desktop */}
+            <div className="hidden sm:block overflow-x-auto">
               <table className="w-full text-left border-collapse">
                 <thead>
                   <tr className="bg-slate-50 border-b border-slate-200 text-xs font-semibold text-slate-600">
                     <th className="py-3 px-6">Tentativa</th>
                     <th className="py-3 px-6">Concluída em</th>
-                    <th className="py-3 px-6 text-right">Questões</th>
-                    <th className="py-3 px-6 text-right">Situação</th>
+                    <th className="py-3 px-6 text-right">Nota</th>
+                    <th className="py-3 px-6 text-right">Resultado</th>
+                    <th className="py-3 px-6 text-right">Revisão</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-100 text-sm">
@@ -914,11 +1330,54 @@ export function CandidatePortal() {
                       <td className="py-3 px-6 font-mono tabular-nums text-xs text-slate-600">
                         {formatDateTimeBr(att.finishedAt)}
                       </td>
-                      <td className="py-3 px-6 text-right font-mono tabular-nums text-slate-700">
-                        {att.totalQuestions}
+                      <td className="py-3 px-6 text-right font-mono tabular-nums">
+                        {att.surveySubmitted && typeof att.score === 'number' ? (
+                          <span
+                            className={`font-semibold ${
+                              att.passed ? 'text-emerald-700' : 'text-red-700'
+                            }`}
+                          >
+                            {att.score.toFixed(1).replace('.', ',')}% ({att.correctCount}/
+                            {att.totalQuestions})
+                          </span>
+                        ) : (
+                          <span className="text-slate-400">—</span>
+                        )}
                       </td>
                       <td className="py-3 px-6 text-right">
-                        <span className="text-xs font-semibold text-emerald-700">Concluída</span>
+                        {att.surveySubmitted && typeof att.passed === 'boolean' ? (
+                          <span
+                            className={`text-xs font-semibold inline-flex items-center gap-1 ${
+                              att.passed ? 'text-emerald-700' : 'text-red-700'
+                            }`}
+                          >
+                            {att.passed ? (
+                              <CheckCircle2 className="w-3.5 h-3.5" aria-hidden="true" />
+                            ) : (
+                              <XCircle className="w-3.5 h-3.5" aria-hidden="true" />
+                            )}
+                            {att.passed ? 'Aprovado' : 'Reprovado'}
+                          </span>
+                        ) : (
+                          <span className="text-xs font-semibold text-amber-700">
+                            Pesquisa pendente
+                          </span>
+                        )}
+                      </td>
+                      <td className="py-3 px-6 text-right">
+                        {att.surveySubmitted && att.id ? (
+                          <button
+                            type="button"
+                            disabled={reviewLoading}
+                            onClick={() => handleOpenReview(att.id!)}
+                            className="h-8 px-3 text-xs font-semibold text-[#0369A1] bg-sky-50 border border-sky-200 rounded-md hover:bg-sky-100 inline-flex items-center gap-1.5 whitespace-nowrap cursor-pointer"
+                          >
+                            <ClipboardList className="w-3.5 h-3.5" aria-hidden="true" />
+                            Revisar questões
+                          </button>
+                        ) : (
+                          <span className="text-xs text-slate-400">—</span>
+                        )}
                       </td>
                     </tr>
                   ))}
